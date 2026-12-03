@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>YMP Mini player</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; user-select: none; font-family: Roboto, Arial, sans-serif; color: #fff; }
+  #card { position: absolute; inset: 4px; display: flex; gap: 12px; padding: 10px; border-radius: 14px; background: rgba(14, 14, 14, 0.97); border: 1px solid rgba(255, 255, 255, 0.1); -webkit-app-region: drag; overflow: hidden; }
+  #glow { position: absolute; inset: 0; opacity: 0.22; pointer-events: none; transition: background 1.2s; }
+  #cover { position: relative; flex: none; width: 88px; height: 88px; border-radius: 10px; background: #222 center / cover no-repeat; cursor: pointer; -webkit-app-region: no-drag; }
+  #cover:hover::after { content: ''; position: absolute; inset: 0; border-radius: 10px; background: rgba(0, 0, 0, 0.35); }
+  #info { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  #title { font-size: 14px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-right: 22px; }
+  #artist { font-size: 12px; color: rgba(255, 255, 255, 0.6); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+  #line { font-size: 12px; font-weight: 600; height: 16px; margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: color 0.6s; }
+  #controls { display: flex; align-items: center; gap: 4px; margin-top: auto; }
+  .btn { -webkit-app-region: no-drag; width: 30px; height: 30px; border: 0; border-radius: 50%; background: transparent; color: #fff; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; }
+  .btn:hover { background: rgba(255, 255, 255, 0.12); }
+  .btn svg { width: 18px; height: 18px; fill: currentColor; }
+  #play { width: 34px; height: 34px; background: #fff; color: #000; }
+  #play:hover { background: #e6e6e6; }
+  #time { margin-left: auto; font-size: 11px; color: rgba(255, 255, 255, 0.55); font-variant-numeric: tabular-nums; }
+  #bar { -webkit-app-region: no-drag; position: absolute; left: 0; right: 0; bottom: 0; height: 10px; cursor: pointer; }
+  #bar .track { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: rgba(255, 255, 255, 0.12); }
+  #bar .fill { position: absolute; left: 0; bottom: 0; height: 3px; width: 0; background: #ff0033; }
+  #bar:hover .track, #bar:hover .fill { height: 5px; }
+  #close { position: absolute; top: 6px; right: 6px; width: 22px; height: 22px; opacity: 0; transition: opacity 0.15s; z-index: 2; }
+  #close svg { width: 14px; height: 14px; }
+  #card:hover #close { opacity: 1; }
+</style>
+</head>
+<body>
+  <div id="card">
+    <div id="glow"></div>
+    <div id="cover" title="Show YMP"></div>
+    <div id="info">
+      <div id="title">Nothing playing</div>
+      <div id="artist"></div>
+      <div id="line"></div>
+      <div id="controls">
+        <button class="btn" id="prev" title="Previous"><svg viewBox="0 0 24 24"><path d="M6 5h2v14H6zM20 5v14L9 12z"/></svg></button>
+        <button class="btn" id="play" title="Play / Pause"><svg viewBox="0 0 24 24"><path id="playIcon" d="M8 5v14l11-7z"/></svg></button>
+        <button class="btn" id="next" title="Next"><svg viewBox="0 0 24 24"><path d="M16 5h2v14h-2zM4 5v14l11-7z"/></svg></button>
+        <span id="time"></span>
+      </div>
+    </div>
+    <button class="btn" id="close" title="Close mini player"><svg viewBox="0 0 24 24"><path d="M6.4 5 12 10.6 17.6 5 19 6.4 13.4 12l5.6 5.6-1.4 1.4-5.6-5.6L6.4 19 5 17.6 10.6 12 5 6.4z"/></svg></button>
+    <div id="bar"><div class="track"></div><div class="fill" id="fill"></div></div>
+  </div>
+  <script>
+    const { ipcRenderer } = require('electron');
+
+    const PLAY = 'M8 5v14l11-7z';
+    const PAUSE = 'M7 5h4v14H7zM13 5h4v14h-4z';
+
+    const el = (id) => document.getElementById(id);
+    let tick = { elapsed: 0, duration: 0, paused: true, at: performance.now() };
+    let lastImage = '';
+
+    function clock(s) {
+      s = Math.max(0, Math.floor(s));
+      return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    }
+
+    function setPaused(paused) {
+      el('playIcon').setAttribute('d', paused ? PLAY : PAUSE);
+    }
+
+    ipcRenderer.on('mini-song', (_e, song) => {
+      if (!song) return;
+      el('title').textContent = song.title || 'Unknown title';
+      el('artist').textContent = song.artist || '';
+      const image = (song.image || '').replace(/=w\d+-h\d+.*$/, '=w180-h180');
+      if (image && image !== lastImage) {
+        lastImage = image;
+        el('cover').style.backgroundImage = `url("${image}")`;
+      }
+      if (typeof song.paused === 'boolean') {
+        tick.paused = song.paused;
+        setPaused(song.paused);
+      }
+    });
+
+    ipcRenderer.on('mini-tick', (_e, data) => {
+      tick = { ...data, at: performance.now() };
+      setPaused(data.paused);
+      const line = el('line');
+      line.textContent = data.line || '';
+      const c = (data.colors && data.colors[0]) || [255, 255, 255];
+      const c2 = (data.colors && data.colors[1]) || c;
+      line.style.color = `rgb(${c[0]}, ${c[1]}, ${c[2]})`;
+      el('fill').style.background = `linear-gradient(90deg, rgb(${c[0]}, ${c[1]}, ${c[2]}), rgb(${c2[0]}, ${c2[1]}, ${c2[2]}))`;
+      el('glow').style.background = `radial-gradient(circle at 15% 50%, rgb(${c[0]}, ${c[1]}, ${c[2]}), transparent 70%)`;
+    });
+
+    function frame() {
+      const now = tick.elapsed + (tick.paused ? 0 : (performance.now() - tick.at) / 1000);
+      const dur = tick.duration || 0;
+      el('fill').style.width = dur ? Math.min(100, (now / dur) * 100) + '%' : '0%';
+      el('time').textContent = dur ? `${clock(Math.min(now, dur))} / ${clock(dur)}` : '';
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+
+    el('prev').addEventListener('click', () => ipcRenderer.send('mini-cmd', 'prev'));
+    el('next').addEventListener('click', () => ipcRenderer.send('mini-cmd', 'next'));
+    el('play').addEventListener('click', () => ipcRenderer.send('mini-cmd', 'playpause'));
+    el('close').addEventListener('click', () => ipcRenderer.send('mini-cmd', 'close'));
+    el('cover').addEventListener('click', () => ipcRenderer.send('mini-cmd', 'show'));
+    el('bar').addEventListener('click', (e) => {
+      const r = el('bar').getBoundingClientRect();
+      ipcRenderer.send('mini-seek', (e.clientX - r.left) / r.width);
+    });
+  </script>
+</body>
+</html>

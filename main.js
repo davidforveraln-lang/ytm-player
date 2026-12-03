@@ -1,15 +1,24 @@
 const {
   app, BrowserWindow, WebContentsView, ipcMain, Menu, Notification, Tray,
   globalShortcut, nativeImage, nativeTheme, net, screen, session, shell,
+  dialog, clipboard,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const zlib = require('zlib');
 const RPC = require('discord-rpc');
 
+app.setPath('userData', path.join(app.getPath('appData'), 'ytm-player'));
 app.commandLine.appendSwitch('disable-features', 'HardwareMediaKeyHandling,MediaSessionService');
-app.setAppUserModelId('ytm-player');
+app.setAppUserModelId(app.isPackaged ? 'com.ymp.player' : 'ytm-player');
 
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  console.log('YMP is already running, showing the existing window. Quit it from the tray to load new code.');
+  app.quit();
+}
+
+const APP_NAME = 'YMP';
 const CLIENT_ID = '1577411214642905200';
 const HOME_URL = 'https://music.youtube.com';
 const LOGIN_URL =
@@ -23,31 +32,44 @@ const BAR_HEIGHT = 36;
 const IMAGE_HOSTS = /(^|\.)(ytimg\.com|ggpht\.com|googleusercontent\.com)$/;
 
 const stateFile = path.join(app.getPath('userData'), 'state.json');
+const lyricsCacheFile = path.join(app.getPath('userData'), 'lyrics-cache.json');
+let stateCache = null;
 let win;
 let view;
 let loginWin = null;
 let eqWin = null;
+let settingsWin = null;
+let lyricsWin = null;
+let miniWin = null;
 let tray = null;
-let rpc;
+let rpc = null;
 let rpcReady = false;
+let rpcRetry = null;
+let rpcWarned = false;
 let quitting = false;
 let boundsTimer = null;
 let sleepTimer = null;
 let sleepEnd = 0;
 let sleepMode = 'off';
 let lastNotifyKey = null;
+let lastSong = null;
+let uiTimer = null;
 
 function loadState() {
-  try {
-    return JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-  } catch {
-    return {};
+  if (!stateCache) {
+    try {
+      stateCache = JSON.parse(fs.readFileSync(stateFile, 'utf8')) || {};
+    } catch {
+      stateCache = {};
+    }
   }
+  return { ...stateCache };
 }
 
 function saveState(partial) {
+  stateCache = { ...loadState(), ...partial };
   try {
-    fs.writeFileSync(stateFile, JSON.stringify({ ...loadState(), ...partial }));
+    fs.writeFileSync(stateFile, JSON.stringify(stateCache));
   } catch (e) {
     console.error('Could not save state:', e.message);
   }
@@ -81,23 +103,18 @@ function pngChunk(type, data) {
   return Buffer.concat([len, body, crc]);
 }
 
-function makeIcon() {
-  const size = 32;
+function encodePng(size, pixel) {
   const stride = size * 4 + 1;
   const raw = Buffer.alloc(stride * size);
   for (let y = 0; y < size; y++) {
     raw[y * stride] = 0;
     for (let x = 0; x < size; x++) {
-      const dx = x + 0.5 - size / 2;
-      const dy = y + 0.5 - size / 2;
-      const dist = Math.sqrt(dx * dx + dy * dy);
-      const alpha = Math.max(0, Math.min(1, 15.5 - dist));
-      const inTriangle = x >= 12 && x <= 24 && Math.abs(y + 0.5 - 16) <= (24 - x) * (7 / 12);
+      const [r, g, b, a] = pixel(x, y);
       const i = y * stride + 1 + x * 4;
-      raw[i] = 255;
-      raw[i + 1] = inTriangle ? 255 : 0;
-      raw[i + 2] = inTriangle ? 255 : 51;
-      raw[i + 3] = Math.round(alpha * 255);
+      raw[i] = r;
+      raw[i + 1] = g;
+      raw[i + 2] = b;
+      raw[i + 3] = a;
     }
   }
   const ihdr = Buffer.alloc(13);
@@ -105,13 +122,65 @@ function makeIcon() {
   ihdr.writeUInt32BE(size, 4);
   ihdr[8] = 8;
   ihdr[9] = 6;
-  const png = Buffer.concat([
+  return Buffer.concat([
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
     pngChunk('IHDR', ihdr),
     pngChunk('IDAT', zlib.deflateSync(raw)),
     pngChunk('IEND', Buffer.alloc(0)),
   ]);
-  return nativeImage.createFromBuffer(png);
+}
+
+function makeIconPng(size) {
+  const s = size / 32;
+  return encodePng(size, (x, y) => {
+    const dx = (x + 0.5) / s - 16;
+    const dy = (y + 0.5) / s - 16;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    const alpha = Math.max(0, Math.min(1, (15.5 - dist) * s));
+    const ux = x / s;
+    const inTriangle = ux >= 12 && ux <= 24 && Math.abs((y + 0.5) / s - 16) <= (24 - ux) * (7 / 12);
+    return [255, inTriangle ? 255 : 0, inTriangle ? 255 : 51, Math.round(alpha * 255)];
+  });
+}
+
+function makeIcon(size = 32) {
+  return nativeImage.createFromBuffer(makeIconPng(size));
+}
+
+function glyphIcon(inside) {
+  const size = 32;
+  const ss = 4;
+  const png = encodePng(size, (x, y) => {
+    let hit = 0;
+    for (let i = 0; i < ss; i++) {
+      for (let j = 0; j < ss; j++) {
+        if (inside((x + (i + 0.5) / ss) / size, (y + (j + 0.5) / ss) / size)) hit++;
+      }
+    }
+    return [255, 255, 255, Math.round((hit / (ss * ss)) * 255)];
+  });
+  return nativeImage.createFromBuffer(png, { scaleFactor: 2 });
+}
+
+function triangle(u, v, x0, x1) {
+  return u >= x0 && u <= x1 && Math.abs(v - 0.5) <= ((x1 - u) / (x1 - x0)) * 0.32;
+}
+
+const GLYPH_SHAPES = {
+  play: (u, v) => triangle(u, v, 0.3, 0.78),
+  pause: (u, v) => v >= 0.2 && v <= 0.8 && ((u >= 0.28 && u <= 0.42) || (u >= 0.58 && u <= 0.72)),
+  next: (u, v) => triangle(u, v, 0.22, 0.62) || (u >= 0.66 && u <= 0.77 && v >= 0.2 && v <= 0.8),
+  prev: (u, v) => GLYPH_SHAPES.next(1 - u, v),
+};
+
+let glyphs = null;
+
+function getGlyphs() {
+  if (!glyphs) {
+    glyphs = {};
+    for (const [name, shape] of Object.entries(GLYPH_SHAPES)) glyphs[name] = glyphIcon(shape);
+  }
+  return glyphs;
 }
 
 async function fetchImageBuffer(url) {
@@ -124,6 +193,10 @@ async function fetchImageBuffer(url) {
   } catch {
     return null;
   }
+}
+
+function alive(w) {
+  return w && !w.isDestroyed();
 }
 
 function sendToView(channel, data) {
@@ -141,6 +214,28 @@ function pushSettings() {
 function setting(partial) {
   saveState(partial);
   pushSettings();
+  refreshUi();
+}
+
+function songKey(song) {
+  return song ? `${song.title}|${song.artist}` : '';
+}
+
+function refreshUi() {
+  clearTimeout(uiTimer);
+  uiTimer = setTimeout(() => {
+    updateTray();
+    updateThumbar();
+    updateTaskbar();
+    if (alive(settingsWin)) settingsWin.webContents.send('settings-model', settingsModel());
+  }, 60);
+}
+
+function showWindow() {
+  if (!alive(win)) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
 }
 
 function layout() {
@@ -149,25 +244,28 @@ function layout() {
   view.setBounds({ x: 0, y: BAR_HEIGHT, width: w, height: Math.max(0, h - BAR_HEIGHT) });
 }
 
+function onScreen(b, margin) {
+  return screen.getAllDisplays().some((d) => {
+    const a = d.workArea;
+    return (
+      b.x < a.x + a.width - margin &&
+      b.x + b.width > a.x + margin &&
+      b.y < a.y + a.height - margin &&
+      b.y + b.height > a.y + margin
+    );
+  });
+}
+
 function startBounds(state) {
   const b = state.bounds;
   if (!b || !b.width || !b.height) return { width: 1200, height: 800 };
-  const visible = screen.getAllDisplays().some((d) => {
-    const a = d.workArea;
-    return (
-      b.x < a.x + a.width - 80 &&
-      b.x + b.width > a.x + 80 &&
-      b.y < a.y + a.height - 80 &&
-      b.y + b.height > a.y + 80
-    );
-  });
-  return visible
+  return onScreen(b, 80)
     ? { x: b.x, y: b.y, width: b.width, height: b.height }
     : { width: b.width, height: b.height };
 }
 
 function saveBounds() {
-  if (!win || win.isDestroyed()) return;
+  if (!alive(win)) return;
   saveState({ bounds: win.getNormalBounds(), maximized: win.isMaximized() });
 }
 
@@ -181,25 +279,80 @@ function toggleWindow() {
   if (win.isVisible() && !win.isMinimized()) {
     win.hide();
   } else {
-    win.show();
-    win.focus();
+    showWindow();
   }
 }
 
-function createTray() {
-  tray = new Tray(makeIcon());
-  tray.setToolTip('YouTube Music');
+function menuText(text) {
+  return String(text).replace(/&/g, '&&');
+}
+
+function trayTitle() {
+  if (!lastSong || !lastSong.title) return APP_NAME;
+  return `${lastSong.paused ? '⏸' : '▶'} ${lastSong.title} – ${lastSong.artist || ''}`;
+}
+
+function updateTray() {
+  if (!tray) return;
+  const song = lastSong && lastSong.title ? trayTitle() : 'Nothing playing';
+  tray.setToolTip(lastSong && lastSong.title ? `${APP_NAME}\n${trayTitle()}`.slice(0, 127) : APP_NAME);
   tray.setContextMenu(
     Menu.buildFromTemplate([
+      { label: menuText(song.length > 60 ? song.slice(0, 59) + '…' : song), enabled: false },
+      { type: 'separator' },
       { label: 'Show / Hide', click: toggleWindow },
       { label: 'Play / Pause', click: () => sendCommand('playpause') },
       { label: 'Next', click: () => sendCommand('next') },
       { label: 'Previous', click: () => sendCommand('prev') },
       { type: 'separator' },
+      { label: 'Mini player', type: 'checkbox', checked: alive(miniWin), click: (item) => setMini(item.checked) },
+      { label: 'Settings…', click: openSettings },
+      { type: 'separator' },
       { label: 'Quit', click: () => { quitting = true; app.quit(); } },
     ])
   );
+}
+
+function createTray() {
+  tray = new Tray(makeIcon());
   tray.on('click', toggleWindow);
+  updateTray();
+}
+
+function updateThumbar() {
+  if (!alive(win) || process.platform !== 'win32') return;
+  try {
+    if (loadState().thumbButtons === false) {
+      win.setThumbarButtons([]);
+      return;
+    }
+    const icons = getGlyphs();
+    const paused = !lastSong || lastSong.paused;
+    win.setThumbarButtons([
+      { tooltip: 'Previous', icon: icons.prev, click: () => sendCommand('prev') },
+      { tooltip: paused ? 'Play' : 'Pause', icon: paused ? icons.play : icons.pause, click: () => sendCommand('playpause') },
+      { tooltip: 'Next', icon: icons.next, click: () => sendCommand('next') },
+    ]);
+  } catch (e) {
+    console.error('Taskbar buttons failed:', e.message);
+  }
+}
+
+function songElapsedNow() {
+  if (!lastSong) return 0;
+  const extra = lastSong.paused ? 0 : (Date.now() - lastSong.at) / 1000;
+  return lastSong.elapsed + extra;
+}
+
+function updateTaskbar() {
+  if (!alive(win)) return;
+  const dur = lastSong && lastSong.duration;
+  if (loadState().taskbarProgress === false || !dur) {
+    win.setProgressBar(-1);
+    return;
+  }
+  const frac = Math.max(0, Math.min(1, songElapsedNow() / dur));
+  win.setProgressBar(frac, { mode: lastSong.paused ? 'paused' : 'normal' });
 }
 
 function registerMediaKeys() {
@@ -258,15 +411,43 @@ const EQ_PRESETS = [
   ['echo', 'Echo', { echo: 40, echoTime: 350, echoFeedback: 45 }],
 ];
 
+const MAX_CUSTOM_PRESETS = 40;
+
+function customPresets() {
+  const list = loadState().eqCustom;
+  return Array.isArray(list) ? list.filter((p) => p && p.id && p.label) : [];
+}
+
+function allPresets() {
+  return [
+    ...EQ_PRESETS.map(([id, label]) => [id, label]),
+    ...customPresets().map((p) => [p.id, p.label]),
+  ];
+}
+
 function eqFromPreset(id) {
   const entry = EQ_PRESETS.find(([pid]) => pid === id);
   const base = eqDefaults();
+  if (!entry) {
+    const custom = customPresets().find((p) => p.id === id);
+    if (custom) return normalizeEq({ ...custom.params, on: true });
+  }
   const p = entry ? entry[2] : {};
   return { ...base, ...p, bands: [...(p.bands || base.bands)] };
 }
 
+function presetPayload() {
+  const presetData = {};
+  for (const [id] of allPresets()) presetData[id] = eqFromPreset(id);
+  return {
+    presets: allPresets(),
+    presetData,
+    custom: customPresets().map((p) => p.id),
+  };
+}
+
 function pushEqToWindow(params, ui) {
-  if (eqWin && !eqWin.isDestroyed()) eqWin.webContents.send('eq-set', { params, ui });
+  if (alive(eqWin)) eqWin.webContents.send('eq-set', { params, ui });
 }
 
 function applyEqPreset(id) {
@@ -276,6 +457,7 @@ function applyEqPreset(id) {
   saveState({ eqParams: params, eqUi: ui });
   sendToView('eq', params);
   pushEqToWindow(params, ui);
+  refreshUi();
 }
 
 function setEqOn(on) {
@@ -285,10 +467,11 @@ function setEqOn(on) {
   saveState({ eqParams: params });
   sendToView('eq', params);
   pushEqToWindow(params, ui);
+  refreshUi();
 }
 
 function openEqualizer() {
-  if (eqWin && !eqWin.isDestroyed()) {
+  if (alive(eqWin)) {
     eqWin.show();
     eqWin.focus();
     return;
@@ -300,6 +483,7 @@ function openEqualizer() {
     minHeight: 560,
     backgroundColor: '#0f0f0f',
     title: 'Equalizer',
+    icon: makeIcon(64),
     autoHideMenuBar: true,
     webPreferences: { nodeIntegration: true, contextIsolation: false },
   });
@@ -310,20 +494,51 @@ function openEqualizer() {
 
 ipcMain.handle('eq-init', () => {
   const state = loadState();
-  const presetData = {};
-  for (const [id] of EQ_PRESETS) presetData[id] = eqFromPreset(id);
   return {
     params: normalizeEq(state.eqParams),
     ui: state.eqUi || { mode: 'easy', preset: 'flat' },
-    presets: EQ_PRESETS.map(([id, label]) => [id, label]),
-    presetData,
+    ...presetPayload(),
   };
 });
 
 ipcMain.on('eq-change', (_e, data) => {
   const params = normalizeEq(data.params);
+  const prev = (loadState().eqUi || {}).preset;
   saveState({ eqParams: params, eqUi: data.ui });
   sendToView('eq', params);
+  if (!data.ui || data.ui.preset !== prev) refreshUi();
+});
+
+ipcMain.handle('eq-save-preset', (_e, { label, params }) => {
+  const name = String(label || '').trim().slice(0, 40);
+  if (!name) return { error: 'Please type a name.' };
+  const list = customPresets();
+  if (list.length >= MAX_CUSTOM_PRESETS) return { error: `You can save up to ${MAX_CUSTOM_PRESETS} presets.` };
+  const clean = normalizeEq(params);
+  delete clean.on;
+  const existing = list.find((p) => p.label.toLowerCase() === name.toLowerCase());
+  let id;
+  if (existing) {
+    id = existing.id;
+    existing.params = clean;
+  } else {
+    id = 'my-' + Date.now().toString(36);
+    list.push({ id, label: name, params: clean });
+  }
+  const ui = { ...(loadState().eqUi || { mode: 'easy' }), preset: id };
+  saveState({ eqCustom: list, eqUi: ui });
+  refreshUi();
+  return { id, ui, ...presetPayload() };
+});
+
+ipcMain.handle('eq-delete-preset', (_e, id) => {
+  const list = customPresets().filter((p) => p.id !== id);
+  const state = loadState();
+  const ui = { ...(state.eqUi || { mode: 'easy' }) };
+  if (ui.preset === id) ui.preset = 'custom';
+  saveState({ eqCustom: list, eqUi: ui });
+  refreshUi();
+  return { ui, ...presetPayload() };
 });
 
 const VIZ_MODES = [
@@ -362,6 +577,8 @@ const LRC_OFFSETS = [
   [-1, 'Later by 1s'],
   [-2, 'Later by 2s'],
 ];
+
+const SONG_OFFSETS = [[null, 'Use general sync'], ...LRC_OFFSETS];
 
 const LRC_SIZES = [[0.85, 'Small'], [1, 'Normal'], [1.25, 'Large'], [1.5, 'Extra large']];
 
@@ -402,25 +619,58 @@ function setSleep(mode) {
       sleepMode = 'off';
       sleepEnd = 0;
       sleepTimer = null;
+      refreshUi();
     }, ms);
   }
+  refreshUi();
+}
+
+function sleepLeft() {
+  return sleepEnd ? Math.max(1, Math.ceil((sleepEnd - Date.now()) / 60000)) : 0;
 }
 
 function sleepLabel() {
   if (sleepMode === 'song') return 'Sleep timer (after this song)';
-  if (sleepEnd) {
-    return `Sleep timer (${Math.max(1, Math.ceil((sleepEnd - Date.now()) / 60000))} min left)`;
-  }
+  if (sleepEnd) return `Sleep timer (${sleepLeft()} min left)`;
   return 'Sleep timer';
+}
+
+function currentVizMode(s) {
+  const mode = s.vizMode || (s.visualizer === false ? 'off' : 'cover');
+  return VIZ_MODES.some(([id]) => id === mode) ? mode : 'cover';
+}
+
+function songOffsetFor(s, key) {
+  const map = s.lrcSongOffsets || {};
+  return key && typeof map[key] === 'number' ? map[key] : null;
+}
+
+function setSongOffset(value) {
+  const key = songKey(lastSong);
+  if (!key) return;
+  const map = { ...(loadState().lrcSongOffsets || {}) };
+  delete map[key];
+  if (typeof value === 'number') map[key] = value;
+  const keys = Object.keys(map);
+  for (let i = 0; i < keys.length - 500; i++) delete map[keys[i]];
+  setting({ lrcSongOffsets: map });
+}
+
+function reloadLyrics() {
+  sendCommand('reload-lyrics');
 }
 
 function pluginsMenu() {
   const s = loadState();
-  let mode = s.vizMode || (s.visualizer === false ? 'off' : 'cover');
-  if (!VIZ_MODES.some(([id]) => id === mode)) mode = 'cover';
+  const mode = currentVizMode(s);
   const eq = normalizeEq(s.eqParams);
+  const preset = (s.eqUi && s.eqUi.preset) || 'flat';
+  const customs = customPresets().map((p) => [p.id, menuText(p.label)]);
+  const key = songKey(lastSong);
 
   return Menu.buildFromTemplate([
+    { label: 'Settings…', click: openSettings },
+    { type: 'separator' },
     {
       label: 'Visualizer',
       submenu: [
@@ -442,7 +692,8 @@ function pluginsMenu() {
         { label: 'Open equalizer…', click: openEqualizer },
         { label: 'Equalizer on', type: 'checkbox', checked: eq.on, click: (item) => setEqOn(item.checked) },
         { type: 'separator' },
-        ...radios(EQ_PRESETS, (s.eqUi && s.eqUi.preset) || 'flat', applyEqPreset),
+        ...radios(EQ_PRESETS, preset, applyEqPreset),
+        ...(customs.length ? [{ type: 'separator' }, ...radios(customs, preset, applyEqPreset)] : []),
       ],
     },
     {
@@ -455,10 +706,19 @@ function pluginsMenu() {
           click: (item) => setting({ lrclib: item.checked }),
         },
         { label: 'Sync', submenu: radios(LRC_OFFSETS, s.lrcOffset || 0, (v) => setting({ lrcOffset: v })) },
+        {
+          label: 'Sync for this song',
+          enabled: !!key,
+          submenu: radios(SONG_OFFSETS, songOffsetFor(s, key), setSongOffset),
+        },
         { label: 'Font size', submenu: radios(LRC_SIZES, s.lrcSize || 1, (v) => setting({ lrcSize: v })) },
+        { type: 'separator' },
+        { label: 'Reload lyrics', enabled: s.lrclib !== false, click: reloadLyrics },
+        { label: 'Search lyrics…', enabled: !!key, click: openLyricsSearch },
       ],
     },
     { label: sleepLabel(), submenu: radios(SLEEP_OPTIONS, sleepMode, (v) => setSleep(v)) },
+    { label: 'Mini player', type: 'checkbox', checked: alive(miniWin), click: (item) => setMini(item.checked) },
     { type: 'separator' },
     {
       label: 'Song notifications',
@@ -484,16 +744,168 @@ function pluginsMenu() {
       ],
     },
     {
+      label: 'Taskbar',
+      submenu: [
+        {
+          label: 'Song progress on taskbar icon',
+          type: 'checkbox',
+          checked: s.taskbarProgress !== false,
+          click: (item) => setting({ taskbarProgress: item.checked }),
+        },
+        {
+          label: 'Playback buttons in taskbar preview',
+          type: 'checkbox',
+          checked: s.thumbButtons !== false,
+          click: (item) => setting({ thumbButtons: item.checked }),
+        },
+      ],
+    },
+    {
       label: 'Close to tray',
       type: 'checkbox',
       checked: s.closeToTray !== false,
       click: (item) => setting({ closeToTray: item.checked }),
     },
+    { type: 'separator' },
+    { label: 'Check YouTube layout…', click: () => sendCommand('diagnose') },
   ]);
 }
 
+function settingsModel() {
+  const s = loadState();
+  const key = songKey(lastSong);
+  return {
+    state: s,
+    vizMode: currentVizMode(s),
+    eqOn: normalizeEq(s.eqParams).on,
+    eqPreset: (s.eqUi && s.eqUi.preset) || 'flat',
+    presets: allPresets(),
+    options: {
+      vizMode: VIZ_MODES,
+      vizColor: VIZ_COLORS,
+      vizSens: VIZ_SENS,
+      vizBars: VIZ_BARS,
+      lrcOffset: LRC_OFFSETS,
+      songOffset: SONG_OFFSETS,
+      lrcSize: LRC_SIZES,
+      sleep: SLEEP_OPTIONS,
+    },
+    sleepMode,
+    sleepLeft: sleepLeft(),
+    song: key ? { title: lastSong.title, artist: lastSong.artist } : null,
+    songOffset: songOffsetFor(s, key),
+    mini: alive(miniWin),
+  };
+}
+
+function openSettings() {
+  if (alive(settingsWin)) {
+    settingsWin.show();
+    settingsWin.focus();
+    return;
+  }
+  settingsWin = new BrowserWindow({
+    width: 620,
+    height: 780,
+    minWidth: 480,
+    minHeight: 420,
+    backgroundColor: '#0f0f0f',
+    title: 'YMP Settings',
+    icon: makeIcon(64),
+    autoHideMenuBar: true,
+    webPreferences: { nodeIntegration: true, contextIsolation: false },
+  });
+  settingsWin.removeMenu();
+  settingsWin.loadFile(path.join(__dirname, 'settings.html'));
+  settingsWin.on('closed', () => { settingsWin = null; });
+}
+
+ipcMain.handle('settings-init', () => settingsModel());
+
+ipcMain.on('settings-set', (_e, partial) => {
+  if (partial && typeof partial === 'object') setting(partial);
+});
+
+ipcMain.on('settings-action', (_e, { action, value }) => {
+  if (action === 'eq-on') setEqOn(!!value);
+  else if (action === 'eq-preset') applyEqPreset(value);
+  else if (action === 'open-eq') openEqualizer();
+  else if (action === 'sleep') setSleep(value);
+  else if (action === 'song-offset') setSongOffset(value);
+  else if (action === 'reload-lyrics') reloadLyrics();
+  else if (action === 'search-lyrics') openLyricsSearch();
+  else if (action === 'diagnose') sendCommand('diagnose');
+  else if (action === 'mini') setMini(!!value);
+});
+
+function miniPosition() {
+  const b = loadState().miniBounds;
+  const size = { width: 380, height: 116 };
+  if (b && Number.isFinite(b.x) && Number.isFinite(b.y) && onScreen({ ...b, ...size }, 40)) {
+    return { x: b.x, y: b.y, ...size };
+  }
+  const a = screen.getPrimaryDisplay().workArea;
+  return { x: a.x + a.width - size.width - 24, y: a.y + a.height - size.height - 24, ...size };
+}
+
+function sendMiniSong() {
+  if (alive(miniWin) && lastSong) miniWin.webContents.send('mini-song', lastSong);
+}
+
+function setMini(on) {
+  if (on) {
+    if (alive(miniWin)) {
+      miniWin.show();
+      miniWin.focus();
+      return;
+    }
+    miniWin = new BrowserWindow({
+      ...miniPosition(),
+      frame: false,
+      transparent: true,
+      resizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      title: 'YMP Mini player',
+      webPreferences: { nodeIntegration: true, contextIsolation: false },
+    });
+    miniWin.loadFile(path.join(__dirname, 'mini.html'));
+    miniWin.webContents.on('did-finish-load', sendMiniSong);
+    miniWin.on('moved', () => {
+      if (!alive(miniWin)) return;
+      const [x, y] = miniWin.getPosition();
+      saveState({ miniBounds: { x, y } });
+    });
+    miniWin.on('closed', () => {
+      miniWin = null;
+      if (!quitting) setting({ miniOpen: false });
+    });
+    setting({ miniOpen: true });
+  } else if (alive(miniWin)) {
+    miniWin.close();
+  } else {
+    setting({ miniOpen: false });
+  }
+}
+
+ipcMain.on('mini-cmd', (_e, cmd) => {
+  if (cmd === 'show') showWindow();
+  else if (cmd === 'close') setMini(false);
+  else if (['playpause', 'next', 'prev'].includes(cmd)) sendCommand(cmd);
+});
+
+ipcMain.on('mini-seek', (_e, frac) => {
+  if (Number.isFinite(frac)) sendToView('seek', Math.max(0, Math.min(1, frac)));
+});
+
+ipcMain.on('mini-tick', (_e, data) => {
+  if (alive(miniWin)) miniWin.webContents.send('mini-tick', data);
+});
+
 function openLoginWindow() {
-  if (loginWin && !loginWin.isDestroyed()) {
+  if (alive(loginWin)) {
     loginWin.focus();
     return;
   }
@@ -538,6 +950,8 @@ function createWindow() {
 
   win = new BrowserWindow({
     ...startBounds(state),
+    title: APP_NAME,
+    icon: makeIcon(64),
     backgroundColor: '#000000',
     titleBarStyle: 'hidden',
     titleBarOverlay: { color: '#000000', symbolColor: '#ffffff', height: BAR_HEIGHT },
@@ -561,6 +975,12 @@ function createWindow() {
     .forEach((ev) => win.on(ev, layout));
   ['resize', 'move', 'maximize', 'unmaximize'].forEach((ev) => win.on(ev, saveBoundsSoon));
   win.on('focus', () => view.webContents.focus());
+  win.on('closed', () => {
+    quitting = true;
+    app.quit();
+  });
+  win.on('show', () => setTimeout(updateThumbar, 300));
+  win.webContents.on('did-finish-load', () => setTimeout(updateThumbar, 300));
 
   win.on('close', (event) => {
     saveBounds();
@@ -569,7 +989,7 @@ function createWindow() {
       win.hide();
       if (!loadState().trayHintShown && tray && typeof tray.displayBalloon === 'function') {
         tray.displayBalloon({
-          title: 'YouTube Music',
+          title: APP_NAME,
           content: 'Still playing in the tray. Right-click the tray icon to quit.',
         });
         saveState({ trayHintShown: true });
@@ -618,16 +1038,47 @@ function createWindow() {
   wc.loadURL(startUrl);
 }
 
+function scheduleRPC() {
+  if (rpcRetry || quitting) return;
+  rpcRetry = setTimeout(() => {
+    rpcRetry = null;
+    startRPC();
+  }, 30000);
+}
+
 async function startRPC() {
-  rpc = new RPC.Client({ transport: 'ipc' });
-  rpc.on('ready', () => {
+  if (rpc) {
+    const old = rpc;
+    rpc = null;
+    old.destroy().catch(() => {});
+  }
+  rpcReady = false;
+  const client = new RPC.Client({ transport: 'ipc' });
+  rpc = client;
+  client.on('error', (e) => console.error('[discord] error:', e && e.message ? e.message : e));
+  client.on('ready', () => {
+    if (rpc !== client) return;
     rpcReady = true;
+    rpcWarned = false;
     console.log('Discord RPC ready');
+    if (lastSong) updatePresence(lastSong);
+  });
+  client.on('disconnected', () => {
+    if (rpc !== client) return;
+    rpcReady = false;
+    console.log('[discord] disconnected, will retry every 30 s');
+    scheduleRPC();
   });
   try {
-    await rpc.login({ clientId: CLIENT_ID });
+    await client.login({ clientId: CLIENT_ID });
   } catch (e) {
-    console.error('RPC login failed:', e.message);
+    if (rpc !== client) return;
+    rpcReady = false;
+    if (!rpcWarned) {
+      console.error('[discord] not connected (' + e.message + '), will retry every 30 s');
+      rpcWarned = true;
+    }
+    scheduleRPC();
   }
 }
 
@@ -647,17 +1098,46 @@ function textOr(value, fallback) {
   return value && value.length >= 2 ? value.slice(0, 128) : fallback;
 }
 
+function updatePresence(song) {
+  if (!rpc || !rpcReady) return;
+  const s = loadState();
+  const title = textOr(song.title, 'Unknown title');
+  const artist = textOr(song.artist, 'Unknown artist');
+
+  if (song.paused) {
+    if (s.discordPaused === false) {
+      rpc.clearActivity().catch((e) => console.error('[discord] failed:', e.message));
+      return;
+    }
+    const paused = {
+      details: title,
+      state: `Paused · ${artist}`.slice(0, 128),
+      instance: false,
+    };
+    if (song.image) paused.assets = { large_image: song.image, large_text: title };
+    setPresence(paused);
+    return;
+  }
+
+  const activity = {
+    details: title,
+    state: artist,
+    timestamps: { start: Math.round(Date.now() - songElapsedNow() * 1000) },
+    instance: false,
+  };
+  if (song.image) activity.assets = { large_image: song.image, large_text: title };
+  if (s.discordButton !== false && song.url) {
+    activity.buttons = [{ label: 'Listen on YouTube Music', url: song.url }];
+  }
+  setPresence(activity);
+}
+
 async function notifySong(song) {
   if (!Notification.isSupported()) return;
   const buf = song.image ? await fetchImageBuffer(song.image) : null;
   const icon = buf ? nativeImage.createFromBuffer(buf) : makeIcon();
   const n = new Notification({ title: song.title, body: song.artist, icon, silent: true });
-  n.on('click', () => {
-    if (win) {
-      win.show();
-      win.focus();
-    }
-  });
+  n.on('click', showWindow);
   n.show();
 }
 
@@ -690,7 +1170,18 @@ function parseLrc(text) {
   return out.sort((a, b) => a.t - b.t);
 }
 
-ipcMain.handle('fetch-lyrics', async (_e, { title, artist, album, duration }) => {
+function toLyricsData(hit) {
+  if (!hit) return null;
+  if (hit.instrumental) return { instrumental: true };
+  if (hit.syncedLyrics) {
+    const synced = parseLrc(hit.syncedLyrics);
+    if (synced.length) return { synced };
+  }
+  if (hit.plainLyrics) return { plain: hit.plainLyrics.split('\n') };
+  return null;
+}
+
+async function findLyrics({ title, artist, album, duration }) {
   const q = encodeURIComponent;
   const clean = cleanTitle(title);
   const dur = duration || 0;
@@ -720,15 +1211,185 @@ ipcMain.handle('fetch-lyrics', async (_e, { title, artist, album, duration }) =>
       hit = ok[0] || null;
     }
   }
+  return toLyricsData(hit);
+}
 
-  if (!hit) return null;
-  if (hit.instrumental) return { instrumental: true };
-  if (hit.syncedLyrics) {
-    const synced = parseLrc(hit.syncedLyrics);
-    if (synced.length) return { synced };
+const LYRICS_CACHE_MAX = 400;
+const NEGATIVE_TTL = 30 * 60 * 1000;
+let lyricsCache = null;
+let lyricsCacheTimer = null;
+const lyricsInflight = new Map();
+
+function lyricsKeyOf(title, artist) {
+  return `${title}|${artist}`.toLowerCase();
+}
+
+function getLyricsCache() {
+  if (!lyricsCache) {
+    lyricsCache = new Map();
+    try {
+      const list = JSON.parse(fs.readFileSync(lyricsCacheFile, 'utf8'));
+      if (Array.isArray(list)) for (const [k, v] of list) lyricsCache.set(k, v);
+    } catch {}
   }
-  if (hit.plainLyrics) return { plain: hit.plainLyrics.split('\n') };
-  return null;
+  return lyricsCache;
+}
+
+function saveLyricsCacheSoon() {
+  clearTimeout(lyricsCacheTimer);
+  lyricsCacheTimer = setTimeout(() => {
+    const list = [...getLyricsCache().entries()].filter(([, v]) => v.data);
+    fs.writeFile(lyricsCacheFile, JSON.stringify(list), (e) => {
+      if (e) console.error('Could not save lyrics cache:', e.message);
+    });
+  }, 2000);
+}
+
+function cacheGet(key, dur) {
+  const cache = getLyricsCache();
+  const entry = cache.get(key);
+  if (!entry) return undefined;
+  if (!entry.data && Date.now() - entry.at > NEGATIVE_TTL) {
+    cache.delete(key);
+    return undefined;
+  }
+  if (dur && entry.dur && Math.abs(entry.dur - dur) > 3) return undefined;
+  return entry.data;
+}
+
+function cacheSet(key, dur, data) {
+  const cache = getLyricsCache();
+  cache.delete(key);
+  cache.set(key, { dur: dur || 0, data, at: Date.now() });
+  while (cache.size > LYRICS_CACHE_MAX) cache.delete(cache.keys().next().value);
+  if (data) saveLyricsCacheSoon();
+}
+
+function cacheDelete(key) {
+  if (getLyricsCache().delete(key)) saveLyricsCacheSoon();
+}
+
+async function lyricsById(id) {
+  const hit = await lrclibGet(`https://lrclib.net/api/get/${encodeURIComponent(id)}`);
+  return toLyricsData(hit);
+}
+
+function getLyrics(args, fresh) {
+  const key = lyricsKeyOf(args.title, args.artist);
+  if (!fresh) {
+    const cached = cacheGet(key, args.duration);
+    if (cached !== undefined) return Promise.resolve(cached);
+    if (lyricsInflight.has(key)) return lyricsInflight.get(key);
+  }
+  const job = (async () => {
+    const pick = (loadState().lrcPicks || {})[key];
+    let data = pick ? await lyricsById(pick) : null;
+    if (!data) data = await findLyrics(args);
+    cacheSet(key, args.duration, data);
+    return data;
+  })();
+  lyricsInflight.set(key, job);
+  job.finally(() => {
+    if (lyricsInflight.get(key) === job) lyricsInflight.delete(key);
+  });
+  return job;
+}
+
+ipcMain.handle('fetch-lyrics', async (_e, args) => {
+  if (args.cacheOnly) {
+    const cached = cacheGet(lyricsKeyOf(args.title, args.artist), 0);
+    return cached === undefined ? { miss: true } : cached;
+  }
+  return getLyrics(args, !!args.fresh);
+});
+
+ipcMain.on('prefetch-lyrics', (_e, args) => {
+  if (!args || !args.title || !args.artist) return;
+  getLyrics(args, false).catch(() => {});
+});
+
+function lyricsSearchModel() {
+  if (!lastSong) return null;
+  const key = lyricsKeyOf(lastSong.title, lastSong.artist);
+  return {
+    key,
+    songKey: songKey(lastSong),
+    title: lastSong.title,
+    artist: lastSong.artist,
+    duration: lastSong.duration || 0,
+    picked: (loadState().lrcPicks || {})[key] || null,
+  };
+}
+
+function openLyricsSearch() {
+  if (alive(lyricsWin)) {
+    lyricsWin.webContents.send('lrc-song', lyricsSearchModel());
+    lyricsWin.show();
+    lyricsWin.focus();
+    return;
+  }
+  lyricsWin = new BrowserWindow({
+    width: 720,
+    height: 760,
+    minWidth: 520,
+    minHeight: 480,
+    backgroundColor: '#0f0f0f',
+    title: 'Search lyrics',
+    icon: makeIcon(64),
+    autoHideMenuBar: true,
+    webPreferences: { nodeIntegration: true, contextIsolation: false },
+  });
+  lyricsWin.removeMenu();
+  lyricsWin.loadFile(path.join(__dirname, 'lyrics.html'));
+  lyricsWin.on('closed', () => { lyricsWin = null; });
+}
+
+function previewOf(hit) {
+  const text = hit.plainLyrics || (hit.syncedLyrics || '').replace(/\[[^\]]*\]/g, '');
+  return text.split('\n').map((l) => l.trim()).filter(Boolean).slice(0, 2).join(' / ');
+}
+
+ipcMain.handle('lrc-search-init', () => lyricsSearchModel());
+
+ipcMain.handle('lrc-search', async (_e, query) => {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const list = await lrclibGet(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`);
+  if (!Array.isArray(list)) return null;
+  return list.slice(0, 40).map((x) => ({
+    id: x.id,
+    track: x.trackName || x.name || '',
+    artist: x.artistName || '',
+    album: x.albumName || '',
+    duration: Math.round(x.duration || 0),
+    synced: !!x.syncedLyrics,
+    plain: !!x.plainLyrics,
+    instrumental: !!x.instrumental,
+    preview: previewOf(x),
+  }));
+});
+
+ipcMain.handle('lrc-pick', async (_e, { key, songKey: sk, id }) => {
+  const data = await lyricsById(id);
+  if (!data) return { error: 'Could not load these lyrics. Try another result.' };
+  const picks = { ...(loadState().lrcPicks || {}) };
+  delete picks[key];
+  picks[key] = id;
+  const keys = Object.keys(picks);
+  for (let i = 0; i < keys.length - 300; i++) delete picks[keys[i]];
+  saveState({ lrcPicks: picks });
+  cacheSet(key, lastSong && lyricsKeyOf(lastSong.title, lastSong.artist) === key ? lastSong.duration : 0, data);
+  sendToView('lyrics-set', { key: sk, data });
+  return { ok: true };
+});
+
+ipcMain.handle('lrc-auto', (_e, { key }) => {
+  const picks = { ...(loadState().lrcPicks || {}) };
+  delete picks[key];
+  saveState({ lrcPicks: picks });
+  cacheDelete(key);
+  reloadLyrics();
+  return { ok: true };
 });
 
 ipcMain.handle('get-resume', () => loadState());
@@ -740,15 +1401,40 @@ ipcMain.on('open-plugins', (_e, x, y) => {
 });
 
 ipcMain.on('viz-data', (_e, data) => {
-  if (win && !win.isDestroyed()) win.webContents.send('viz-data', data);
+  if (alive(win)) win.webContents.send('viz-data', data);
 });
 
 ipcMain.on('sleep-done', () => {
   sleepMode = 'off';
+  refreshUi();
+});
+
+ipcMain.on('diagnose-result', async (_e, report) => {
+  if (!report || !Array.isArray(report.items)) return;
+  const failed = report.items.filter((i) => !i.ok);
+  const lines = report.items.map((i) => `${i.ok ? '✓' : '✗'} ${i.label}${i.detail ? ' (' + i.detail + ')' : ''}`);
+  const text = [...lines, '', ...(report.notes || [])].join('\n');
+  showWindow();
+  const { response } = await dialog.showMessageBox(win, {
+    type: failed.length ? 'warning' : 'info',
+    title: 'YouTube layout check',
+    message: failed.length
+      ? `${failed.length} of ${report.items.length} items were not found`
+      : `All ${report.items.length} items were found`,
+    detail: text,
+    buttons: ['Copy report', 'Close'],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true,
+  });
+  if (response === 0) clipboard.writeText(`YMP layout check\n${text}`);
 });
 
 ipcMain.on('song-update', (_e, song) => {
   const s = loadState();
+  const prevKey = songKey(lastSong);
+  const prevPaused = lastSong ? lastSong.paused : null;
+  lastSong = { ...song, at: Date.now() };
 
   if (!song.paused) {
     const key = `${song.title}|${song.artist}`;
@@ -760,38 +1446,14 @@ ipcMain.on('song-update', (_e, song) => {
     }
   }
 
-  if (!rpcReady) return;
+  sendMiniSong();
+  if (prevKey !== songKey(lastSong) || prevPaused !== song.paused) refreshUi();
+  else updateTaskbar();
 
-  const title = textOr(song.title, 'Unknown title');
-  const artist = textOr(song.artist, 'Unknown artist');
-
-  if (song.paused) {
-    if (s.discordPaused === false) {
-      rpc.clearActivity().catch(console.error);
-      return;
-    }
-    const paused = {
-      details: title,
-      state: `Paused · ${artist}`.slice(0, 128),
-      instance: false,
-    };
-    if (song.image) paused.assets = { large_image: song.image, large_text: title };
-    setPresence(paused);
-    return;
-  }
-
-  const activity = {
-    details: title,
-    state: artist,
-    timestamps: { start: Date.now() - song.elapsed * 1000 },
-    instance: false,
-  };
-  if (song.image) activity.assets = { large_image: song.image, large_text: title };
-  if (s.discordButton !== false && song.url) {
-    activity.buttons = [{ label: 'Listen on YouTube Music', url: song.url }];
-  }
-  setPresence(activity);
+  updatePresence(lastSong);
 });
+
+app.on('second-instance', showWindow);
 
 app.on('before-quit', () => {
   quitting = true;
@@ -802,10 +1464,13 @@ app.on('will-quit', () => {
 });
 
 app.whenReady().then(() => {
+  if (!gotLock) return;
   createWindow();
   createTray();
   registerMediaKeys();
   startRPC();
+  setInterval(updateTaskbar, 1000);
+  if (loadState().miniOpen === true) setMini(true);
 });
 
 app.on('window-all-closed', () => app.quit());

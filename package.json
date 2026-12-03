@@ -1,16 +1,49 @@
 {
   "name": "ytm-player",
-  "version": "1.0.0",
-  "description": "",
+  "version": "1.1.0",
+  "description": "YMP, a desktop player for YouTube Music",
   "main": "main.js",
   "scripts": {
-      "start": "electron .",
-      "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "electron .",
+    "dist": "electron-builder --win nsis portable"
   },
   "keywords": [],
   "type": "commonjs",
   "dependencies": {
-    "discord-rpc": "^4.0.1",
-    "electron": "^45.5.0"
+    "discord-rpc": "^4.0.1"
+  },
+  "devDependencies": {
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.ymp.player",
+    "productName": "YMP",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "titlebar.html",
+      "equalizer.html",
+      "settings.html",
+      "lyrics.html",
+      "mini.html",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "shortcutName": "YMP",
+      "artifactName": "YMP-Setup-${version}.exe"
+    },
+    "portable": {
+      "artifactName": "YMP-Portable-${version}.exe"
+    }
   }
 }

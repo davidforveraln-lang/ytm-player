@@ -56,6 +56,11 @@ let glowEnabled = false;
 let lrcEnabled = true;
 let lrcOffset = 0;
 let lrcScale = 1;
+let songOffsets = {};
+let miniActive = false;
+let lyricsFresh = false;
+let lyricsProbeKey = '';
+let prefetchKey = '';
 
 let videoCache = null;
 let videoCacheTime = 0;
@@ -172,6 +177,8 @@ function applySettings(s) {
   lrcEnabled = settings.lrclib !== false;
   lrcOffset = settings.lrcOffset || 0;
   lrcScale = settings.lrcSize || 1;
+  songOffsets = settings.lrcSongOffsets || {};
+  miniActive = settings.miniOpen === true;
   if (document.documentElement) {
     document.documentElement.style.setProperty('--lrc-scale', String(lrcScale));
   }
@@ -359,9 +366,11 @@ function renderLyrics() {
 }
 
 async function loadLyrics(id, title, artist, album, duration) {
+  const fresh = lyricsFresh;
+  lyricsFresh = false;
   let data = null;
   try {
-    data = await ipcRenderer.invoke('fetch-lyrics', { title, artist, album, duration });
+    data = await ipcRenderer.invoke('fetch-lyrics', { title, artist, album, duration, fresh });
   } catch (e) {
     console.error('Lyrics failed:', e);
   }
@@ -376,6 +385,74 @@ async function loadLyrics(id, title, artist, album, duration) {
   lyricsData = data;
   renderLyrics();
 }
+
+async function probeLyrics(id, title, artist) {
+  let data;
+  try {
+    data = await ipcRenderer.invoke('fetch-lyrics', { title, artist, cacheOnly: true });
+  } catch {
+    return;
+  }
+  if (id !== currentSongKey || lyricsKey === id || (data && data.miss)) return;
+  lyricsKey = id;
+  lyricsData = data;
+  renderLyrics();
+}
+
+function nextQueueSong() {
+  const items = Array.from(document.querySelectorAll('ytmusic-player-queue-item'))
+    .filter((i) => !i.closest('#counterpart-renderer'));
+  const idx = items.findIndex((i) => i.hasAttribute('selected'));
+  if (idx < 0 || idx + 1 >= items.length) return null;
+  const item = items[idx + 1];
+  const title = item.querySelector('.song-title')?.textContent.trim();
+  const artist = (item.querySelector('.byline')?.textContent || '').split('•')[0].trim();
+  const duration = parseClock(item.querySelector('.duration')?.textContent || '') || 0;
+  return title && artist ? { title, artist, duration } : null;
+}
+
+function prefetchNext() {
+  const next = nextQueueSong();
+  if (!next) return;
+  const key = `${next.title}|${next.artist}`;
+  if (key === prefetchKey || key === currentSongKey) return;
+  prefetchKey = key;
+  ipcRenderer.send('prefetch-lyrics', { title: next.title, artist: next.artist, album: '', duration: next.duration });
+}
+
+function reloadLyrics() {
+  lyricsKey = '';
+  lyricsData = null;
+  renderLyrics();
+  lyricsFresh = true;
+  lyricsProbeKey = currentSongKey;
+  pendingSince = 0;
+}
+
+function currentOffset() {
+  const own = songOffsets[currentSongKey];
+  return typeof own === 'number' ? own : lrcOffset;
+}
+
+function activeLyricIndex() {
+  if (!lyricsData || !lyricsData.synced) return -1;
+  const video = getVideo();
+  const now = video ? Math.max(0, songTime(video)) + 0.25 + currentOffset() : 0;
+  let idx = -1;
+  for (let i = 0; i < lrcLines.length; i++) {
+    if (lrcLines[i].t <= now) idx = i;
+    else break;
+  }
+  return idx;
+}
+
+ipcRenderer.on('lyrics-set', (_e, msg) => {
+  if (!msg || msg.key !== currentSongKey) return;
+  lyricsKey = msg.key;
+  lyricsProbeKey = msg.key;
+  lyricsData = msg.data;
+  renderLyrics();
+});
 
 function lyricsTabEl() {
   const lists = document.querySelectorAll('ytmusic-player-page tp-yt-paper-tabs');
@@ -434,13 +511,7 @@ function updateLrc() {
 
   if (!lyricsData.synced) return;
 
-  const video = getVideo();
-  const now = video ? Math.max(0, songTime(video)) + 0.25 + lrcOffset : 0;
-  let idx = -1;
-  for (let i = 0; i < lrcLines.length; i++) {
-    if (lrcLines[i].t <= now) idx = i;
-    else break;
-  }
+  const idx = activeLyricIndex();
 
   const justShown = !lrcShown;
   lrcShown = true;
@@ -826,8 +897,58 @@ ipcRenderer.on('command', (_e, cmd) => {
     sleepSongKey = currentSongKey;
   } else if (cmd === 'sleep-cancel') {
     cancelSleep();
+  } else if (cmd === 'reload-lyrics') {
+    reloadLyrics();
+  } else if (cmd === 'diagnose') {
+    ipcRenderer.send('diagnose-result', diagnose());
   }
 });
+
+ipcRenderer.on('seek', (_e, frac) => {
+  const video = getVideo();
+  const total = domDuration() || (video && isFinite(video.duration) ? video.duration : 0);
+  if (video && total) video.currentTime = toVideoTime(frac * total);
+});
+
+const DIAG_CHECKS = [
+  ['Player bar', 'ytmusic-player-bar'],
+  ['Song title', '.title.ytmusic-player-bar'],
+  ['Artist line', '.byline.ytmusic-player-bar'],
+  ['Time text', 'ytmusic-player-bar .time-info'],
+  ['Progress bar', 'ytmusic-player-bar #progress-bar'],
+  ['Player bar background', '#player-bar-background'],
+  ['Next button', 'ytmusic-player-bar .next-button'],
+  ['Previous button', 'ytmusic-player-bar .previous-button'],
+  ['Cover image', 'ytmusic-player-bar img.image'],
+  ['Player page', 'ytmusic-player-page', true],
+  ['Cover area', 'ytmusic-player-page ytmusic-player', true],
+  ['Main panel', 'ytmusic-player-page #main-panel', true],
+  ['Up next / Lyrics tabs', 'ytmusic-player-page tp-yt-paper-tabs', true],
+  ['Up next queue', 'ytmusic-player-queue-item', true],
+];
+
+function diagnose() {
+  const items = DIAG_CHECKS.map(([label, sel, pageOnly]) => {
+    const count = document.querySelectorAll(sel).length;
+    return { label, ok: count > 0, detail: count ? '' : sel + (pageOnly ? ', open the player page' : '') };
+  });
+  const videos = document.querySelectorAll('video').length;
+  items.push({ label: 'Video element', ok: videos > 0, detail: videos > 1 ? `${videos} found` : '' });
+  const found = lyricsTabEl();
+  items.push({ label: 'Lyrics tab', ok: !!found, detail: found ? '' : 'open the player page' });
+  const total = domDuration();
+  items.push({ label: 'Song length readable', ok: total > 0, detail: total ? '' : 'start a song' });
+  items.push({ label: 'Audio connected', ok: !!audioCtx && !!analyser, detail: audioCtx ? audioCtx.state : 'start a song' });
+  const video = getVideo();
+  const notes = [
+    `Page: ${location.pathname}`,
+    `Window: ${window.innerWidth}x${window.innerHeight}`,
+    `Song: ${currentSongKey || 'none'}`,
+    `Time offset: ${timeOffset.toFixed(2)} s, song time: ${video ? songTime(video).toFixed(1) : '-'} s, shown: ${readDomTime() ?? '-'} s`,
+    `Lyrics: ${!lrcEnabled ? 'off' : lyricsData ? (lyricsData.synced ? 'synced' : lyricsData.plain ? 'plain' : 'instrumental') : 'none'}`,
+  ];
+  return { items, notes };
+}
 
 let canvas = null;
 let g = null;
@@ -1322,6 +1443,11 @@ setInterval(() => {
     pendingSince = Date.now();
   }
 
+  if (lrcEnabled && lyricsProbeKey !== currentSongKey && currentSongKey !== lyricsKey) {
+    lyricsProbeKey = currentSongKey;
+    probeLyrics(currentSongKey, title, artist);
+  }
+
   const settled = Date.now() - pendingSince > 1200;
   if (lrcEnabled && settled && currentSongKey !== lyricsKey && duration > 0) {
     lyricsKey = currentSongKey;
@@ -1330,8 +1456,22 @@ setInterval(() => {
     loadLyrics(currentSongKey, title, artist, album, duration);
   }
 
+  if (lrcEnabled && settled && lyricsKey === currentSongKey) prefetchNext();
+
   const paused = video.paused;
-  const elapsed = Math.floor(Math.max(0, songTime(video)));
+  const songSeconds = Math.max(0, songTime(video));
+  const elapsed = Math.floor(songSeconds);
+
+  if (miniActive) {
+    const idx = activeLyricIndex();
+    ipcRenderer.send('mini-tick', {
+      elapsed: songSeconds,
+      duration,
+      paused,
+      line: idx > 0 && lrcLines[idx] ? lrcLines[idx].text || '♪' : '',
+      colors: tgtColors.map((c) => c.map((v) => Math.round(v))),
+    });
+  }
 
   if (location.pathname === '/watch' && Date.now() - lastSave > 3000) {
     lastSave = Date.now();
@@ -1348,7 +1488,7 @@ setInterval(() => {
   const videoId = currentVideoId();
   const url = videoId ? `https://music.youtube.com/watch?v=${videoId}` : '';
 
-  const key = `${title}|${artist}|${paused}`;
+  const key = `${title}|${artist}|${paused}|${duration}`;
   const expected = lastElapsed + (Date.now() - lastSent) / 1000;
   const seeked = !paused && Math.abs(elapsed - expected) > 3;
 
@@ -1356,6 +1496,6 @@ setInterval(() => {
     lastKey = key;
     lastElapsed = elapsed;
     lastSent = Date.now();
-    ipcRenderer.send('song-update', { title, artist, elapsed, image, paused, url });
+    ipcRenderer.send('song-update', { title, artist, elapsed, image, paused, url, duration });
   }
-}, 1000);
+}, 500);

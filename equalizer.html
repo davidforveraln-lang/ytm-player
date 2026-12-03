@@ -24,6 +24,17 @@
   .chip { border: 1px solid var(--line); background: #1c1c1c; color: #fff; padding: 7px 14px; border-radius: 999px; cursor: pointer; font-size: 13px; }
   .chip:hover { background: #262626; }
   .chip.active { background: var(--accent); border-color: var(--accent); }
+  .chip.mine { display: inline-flex; align-items: center; gap: 8px; border-style: dashed; }
+  .chip.mine.active { border-style: solid; }
+  .chip .x { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; margin-right: -6px; border-radius: 50%; font-size: 14px; line-height: 1; color: var(--dim); }
+  .chip .x:hover { background: rgba(255, 255, 255, 0.18); color: #fff; }
+  .chip.add { color: var(--dim); border-style: dashed; background: transparent; }
+  .chip.add:hover { color: #fff; }
+  .saveRow { display: flex; align-items: center; gap: 8px; margin: -8px 0 18px; flex-wrap: wrap; }
+  .saveRow input { flex: 0 1 260px; background: #1c1c1c; border: 1px solid var(--line); border-radius: 999px; color: #fff; padding: 8px 14px; font-size: 13px; outline: none; }
+  .saveRow input:focus { border-color: var(--accent); }
+  .saveRow .primary { border: 0; background: var(--accent); color: #fff; padding: 8px 16px; border-radius: 999px; cursor: pointer; font-size: 13px; }
+  .saveRow .err { color: #ff6b81; font-size: 12px; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; margin-bottom: 14px; }
   .card h2 { margin: 0 0 12px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--dim); font-weight: 600; }
   .slider { margin-bottom: 14px; }
@@ -52,6 +63,12 @@
 
   <div id="main">
     <div class="chips" id="chips"></div>
+    <div class="saveRow hidden" id="saveRow">
+      <input id="saveName" maxlength="40" placeholder="Preset name (same name replaces it)">
+      <button class="primary" id="saveOk">Save</button>
+      <button class="ghost" id="saveCancel">Cancel</button>
+      <span class="err" id="saveErr"></span>
+    </div>
 
     <section id="easy" class="card">
       <h2>Quick settings</h2>
@@ -110,6 +127,7 @@
   let ui = { mode: 'easy', preset: 'flat' };
   let presets = [];
   let presetData = {};
+  let customIds = [];
   const controls = {};
 
   const canvas = document.getElementById('curve');
@@ -168,21 +186,92 @@
     return wrap;
   }
 
-  function buildUI() {
+  function applyPayload(res) {
+    presets = res.presets;
+    presetData = res.presetData;
+    customIds = res.custom || [];
+    buildChips();
+  }
+
+  function buildChips() {
     const chips = document.getElementById('chips');
+    chips.textContent = '';
     for (const [id, label] of presets) {
+      const mine = customIds.includes(id);
       const button = document.createElement('button');
-      button.className = 'chip';
+      button.className = 'chip' + (mine ? ' mine' : '');
       button.dataset.id = id;
-      button.textContent = label;
+      const text = document.createElement('span');
+      text.textContent = label;
+      button.appendChild(text);
       button.addEventListener('click', () => {
         params = { ...JSON.parse(JSON.stringify(presetData[id])), on: params.on };
         ui.preset = id;
         emit();
         refreshUI();
       });
+      if (mine) {
+        const x = document.createElement('span');
+        x.className = 'x';
+        x.textContent = '×';
+        x.title = 'Delete this preset';
+        x.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          const res = await ipcRenderer.invoke('eq-delete-preset', id);
+          applyPayload(res);
+          ui.preset = res.ui.preset;
+          refreshUI();
+        });
+        button.appendChild(x);
+      }
       chips.appendChild(button);
     }
+    const add = document.createElement('button');
+    add.className = 'chip add';
+    add.textContent = '+ Save current';
+    add.addEventListener('click', openSave);
+    chips.appendChild(add);
+  }
+
+  const saveRow = document.getElementById('saveRow');
+  const saveName = document.getElementById('saveName');
+  const saveErr = document.getElementById('saveErr');
+
+  function openSave() {
+    const current = presets.find(([id]) => id === ui.preset && customIds.includes(id));
+    saveName.value = current ? current[1] : '';
+    saveErr.textContent = '';
+    saveRow.classList.remove('hidden');
+    saveName.focus();
+    saveName.select();
+  }
+
+  function closeSave() {
+    saveRow.classList.add('hidden');
+    saveErr.textContent = '';
+  }
+
+  async function doSave() {
+    const res = await ipcRenderer.invoke('eq-save-preset', { label: saveName.value, params });
+    if (res.error) {
+      saveErr.textContent = res.error;
+      return;
+    }
+    applyPayload(res);
+    ui.preset = res.id;
+    closeSave();
+    refreshUI();
+  }
+
+  document.getElementById('saveOk').addEventListener('click', doSave);
+  document.getElementById('saveCancel').addEventListener('click', closeSave);
+  saveName.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') doSave();
+    if (e.key === 'Escape') closeSave();
+  });
+
+  function buildUI() {
+    buildChips();
 
     const easyBox = document.getElementById('easySliders');
     EASY.forEach((def) => easyBox.appendChild(makeSlider(def)));
@@ -357,6 +446,7 @@
     ui = data.ui;
     presets = data.presets;
     presetData = data.presetData;
+    customIds = data.custom || [];
     buildUI();
     refreshUI();
   });

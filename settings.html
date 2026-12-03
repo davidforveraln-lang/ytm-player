@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>YMP Settings</title>
+<style>
+  :root { --bg: #0f0f0f; --card: #181818; --line: rgba(255, 255, 255, 0.08); --dim: rgba(255, 255, 255, 0.6); --accent: #ff0033; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: #fff; font-family: Roboto, Arial, sans-serif; user-select: none; }
+  body { padding: 18px 22px 30px; }
+  h1 { margin: 0 0 16px; font-size: 20px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 6px 18px; margin-bottom: 14px; }
+  .card h2 { margin: 12px 0 4px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--dim); font-weight: 600; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 11px 0; border-top: 1px solid var(--line); min-height: 50px; }
+  .card h2 + .row { border-top: 0; }
+  .row .text { min-width: 0; }
+  .row .label { font-size: 14px; }
+  .row .hint { font-size: 12px; color: var(--dim); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row.disabled .label, .row.disabled select { opacity: 0.45; }
+  select { flex: none; min-width: 190px; max-width: 260px; background: #242424; color: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; font-size: 13px; outline: none; cursor: pointer; }
+  select:focus { border-color: var(--accent); }
+  option { background: #242424; }
+  .switch { flex: none; width: 40px; height: 22px; border-radius: 11px; background: rgba(255, 255, 255, 0.25); position: relative; cursor: pointer; transition: background 0.15s; }
+  .switch .knob { position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: left 0.15s; }
+  .switch.on { background: var(--accent); }
+  .switch.on .knob { left: 20px; }
+  .buttons { display: flex; gap: 8px; flex-wrap: wrap; }
+  .ghost { border: 1px solid var(--line); background: transparent; color: #fff; padding: 7px 14px; border-radius: 999px; cursor: pointer; font-size: 13px; }
+  .ghost:hover { background: #242424; }
+  .ghost:disabled { opacity: 0.4; cursor: default; background: transparent; }
+</style>
+</head>
+<body>
+  <h1>Settings</h1>
+  <div id="root"></div>
+<script>
+  const { ipcRenderer } = require('electron');
+
+  const s = (m, key, def) => (m.state[key] === undefined ? def : m.state[key]);
+  const on = (m, key) => m.state[key] !== false;
+
+  const SECTIONS = [
+    ['Visualizer', [
+      { type: 'select', label: 'Style', key: 'vizMode', opts: (m) => m.options.vizMode, value: (m) => m.vizMode },
+      { type: 'select', label: 'Colors', key: 'vizColor', opts: (m) => m.options.vizColor, value: (m) => s(m, 'vizColor', 'cover') },
+      { type: 'select', label: 'Sensitivity', key: 'vizSens', opts: (m) => m.options.vizSens, value: (m) => s(m, 'vizSens', 1) },
+      { type: 'select', label: 'Bar count', key: 'vizBars', opts: (m) => m.options.vizBars, value: (m) => s(m, 'vizBars', 64) },
+      { type: 'toggle', label: 'Background glow', hint: 'Colored light around the cover', key: 'glow', value: (m) => m.state.glow === true },
+    ]],
+    ['Lyrics', [
+      { type: 'toggle', label: 'LRCLIB lyrics', hint: 'Synced lyrics in the Lyrics tab', key: 'lrclib', value: (m) => on(m, 'lrclib') },
+      { type: 'select', label: 'Sync (all songs)', hint: 'Positive means lyrics appear earlier', key: 'lrcOffset', opts: (m) => m.options.lrcOffset, value: (m) => s(m, 'lrcOffset', 0) },
+      {
+        type: 'select', label: 'Sync for this song', action: 'song-offset',
+        opts: (m) => m.options.songOffset, value: (m) => m.songOffset,
+        hint: (m) => (m.song ? `${m.song.title} – ${m.song.artist}` : 'Play a song first'),
+        disabled: (m) => !m.song,
+      },
+      { type: 'select', label: 'Font size', key: 'lrcSize', opts: (m) => m.options.lrcSize, value: (m) => s(m, 'lrcSize', 1) },
+      {
+        type: 'buttons', label: 'This song',
+        buttons: [['Reload lyrics', 'reload-lyrics', (m) => !on(m, 'lrclib')], ['Search lyrics…', 'search-lyrics', (m) => !m.song]],
+      },
+    ]],
+    ['Equalizer', [
+      { type: 'toggle', label: 'Equalizer on', action: 'eq-on', value: (m) => m.eqOn },
+      {
+        type: 'select', label: 'Preset', action: 'eq-preset', value: (m) => m.eqPreset,
+        opts: (m) => (m.presets.some(([id]) => id === m.eqPreset) ? m.presets : [...m.presets, ['custom', 'Custom (edited)']]),
+      },
+      { type: 'buttons', label: 'Fine tuning', buttons: [['Open equalizer…', 'open-eq']] },
+    ]],
+    ['Playback', [
+      {
+        type: 'select', label: 'Sleep timer', action: 'sleep', opts: (m) => m.options.sleep, value: (m) => m.sleepMode,
+        hint: (m) => (m.sleepMode === 'song' ? 'Stops after this song' : m.sleepLeft ? `${m.sleepLeft} min left` : 'Off'),
+      },
+      { type: 'toggle', label: 'Mini player', hint: 'Small always-on-top window', action: 'mini', value: (m) => m.mini },
+    ]],
+    ['Notifications and Discord', [
+      { type: 'toggle', label: 'Song notifications', hint: 'Only when YMP is not in front', key: 'notify', value: (m) => on(m, 'notify') },
+      { type: 'toggle', label: 'Discord: Listen button', hint: 'Other people see it, you do not', key: 'discordButton', value: (m) => on(m, 'discordButton') },
+      { type: 'toggle', label: 'Discord: Paused status', key: 'discordPaused', value: (m) => on(m, 'discordPaused') },
+    ]],
+    ['Window and taskbar', [
+      { type: 'toggle', label: 'Song progress on taskbar icon', key: 'taskbarProgress', value: (m) => on(m, 'taskbarProgress') },
+      { type: 'toggle', label: 'Playback buttons in taskbar preview', hint: 'Hover the YMP taskbar icon', key: 'thumbButtons', value: (m) => on(m, 'thumbButtons') },
+      { type: 'toggle', label: 'Close to tray', hint: 'The X button hides YMP instead of quitting', key: 'closeToTray', value: (m) => on(m, 'closeToTray') },
+    ]],
+    ['Tools', [
+      { type: 'buttons', label: 'Troubleshooting', hint: 'Shows which YouTube parts YMP can find', buttons: [['Check YouTube layout…', 'diagnose']] },
+    ]],
+  ];
+
+  const updaters = [];
+  let model = null;
+
+  function send(def, value) {
+    if (def.action) ipcRenderer.send('settings-action', { action: def.action, value });
+    else ipcRenderer.send('settings-set', { [def.key]: value });
+  }
+
+  function resolve(v) {
+    return typeof v === 'function' ? v(model) : v;
+  }
+
+  function makeRow(def) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const text = document.createElement('div');
+    text.className = 'text';
+    const label = document.createElement('div');
+    label.className = 'label';
+    label.textContent = def.label;
+    const hint = document.createElement('div');
+    hint.className = 'hint';
+    text.append(label, hint);
+    row.appendChild(text);
+
+    const update = [];
+    update.push(() => {
+      const h = resolve(def.hint) || '';
+      hint.textContent = h;
+      hint.style.display = h ? '' : 'none';
+      row.classList.toggle('disabled', !!resolve(def.disabled));
+    });
+
+    if (def.type === 'toggle') {
+      const sw = document.createElement('div');
+      sw.className = 'switch';
+      const knob = document.createElement('div');
+      knob.className = 'knob';
+      sw.appendChild(knob);
+      sw.addEventListener('click', () => {
+        const next = !sw.classList.contains('on');
+        sw.classList.toggle('on', next);
+        send(def, next);
+      });
+      update.push(() => sw.classList.toggle('on', !!def.value(model)));
+      row.appendChild(sw);
+    } else if (def.type === 'select') {
+      const sel = document.createElement('select');
+      let lastOpts = '';
+      sel.addEventListener('change', () => send(def, JSON.parse(sel.value)));
+      update.push(() => {
+        const opts = def.opts(model);
+        const sig = JSON.stringify(opts);
+        if (sig !== lastOpts) {
+          lastOpts = sig;
+          sel.textContent = '';
+          for (const [value, text] of opts) {
+            const o = document.createElement('option');
+            o.value = JSON.stringify(value);
+            o.textContent = text;
+            if (value === 'custom') o.disabled = true;
+            sel.appendChild(o);
+          }
+        }
+        sel.value = JSON.stringify(def.value(model));
+        sel.disabled = !!resolve(def.disabled);
+      });
+      row.appendChild(sel);
+    } else if (def.type === 'buttons') {
+      const box = document.createElement('div');
+      box.className = 'buttons';
+      for (const [text, action, disabled] of def.buttons) {
+        const b = document.createElement('button');
+        b.className = 'ghost';
+        b.textContent = text;
+        b.addEventListener('click', () => ipcRenderer.send('settings-action', { action }));
+        if (disabled) update.push(() => { b.disabled = !!disabled(model); });
+        box.appendChild(b);
+      }
+      row.appendChild(box);
+    }
+
+    updaters.push(...update);
+    return row;
+  }
+
+  function build() {
+    const root = document.getElementById('root');
+    for (const [title, defs] of SECTIONS) {
+      const card = document.createElement('section');
+      card.className = 'card';
+      const h = document.createElement('h2');
+      h.textContent = title;
+      card.appendChild(h);
+      defs.forEach((def) => card.appendChild(makeRow(def)));
+      root.appendChild(card);
+    }
+  }
+
+  function refresh(m) {
+    model = m;
+    updaters.forEach((fn) => fn());
+  }
+
+  ipcRenderer.on('settings-model', (_e, m) => refresh(m));
+
+  ipcRenderer.invoke('settings-init').then((m) => {
+    model = m;
+    build();
+    refresh(m);
+  });
+
+  setInterval(() => {
+    if (model && model.sleepLeft) ipcRenderer.invoke('settings-init').then(refresh);
+  }, 30000);
+</script>
+</body>
+</html>

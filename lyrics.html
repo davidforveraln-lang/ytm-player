@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Search lyrics</title>
+<style>
+  :root { --bg: #0f0f0f; --card: #181818; --line: rgba(255, 255, 255, 0.08); --dim: rgba(255, 255, 255, 0.6); --accent: #ff0033; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: #fff; font-family: Roboto, Arial, sans-serif; }
+  body { padding: 18px 22px 30px; }
+  h1 { margin: 0 0 4px; font-size: 20px; }
+  #song { color: var(--dim); font-size: 13px; margin-bottom: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  form { display: flex; gap: 8px; margin-bottom: 10px; }
+  input { flex: 1; background: #1c1c1c; border: 1px solid var(--line); border-radius: 999px; color: #fff; padding: 9px 16px; font-size: 14px; outline: none; }
+  input:focus { border-color: var(--accent); }
+  .primary { border: 0; background: var(--accent); color: #fff; padding: 9px 18px; border-radius: 999px; cursor: pointer; font-size: 13px; }
+  .ghost { border: 1px solid var(--line); background: transparent; color: #fff; padding: 7px 14px; border-radius: 999px; cursor: pointer; font-size: 13px; }
+  .ghost:hover { background: #242424; }
+  #bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; min-height: 34px; }
+  #status { font-size: 13px; color: var(--dim); }
+  .item { display: flex; gap: 14px; align-items: center; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin-bottom: 8px; }
+  .item.picked { border-color: var(--accent); }
+  .item .meta { flex: 1; min-width: 0; }
+  .item .name { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item .sub { font-size: 12px; color: var(--dim); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item .preview { font-size: 12px; color: rgba(255, 255, 255, 0.45); margin-top: 5px; font-style: italic; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .badge { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 999px; margin-right: 6px; background: #2a2a2a; color: var(--dim); font-style: normal; }
+  .badge.synced { background: rgba(255, 0, 51, 0.2); color: #ff8095; }
+  .badge.close { background: rgba(80, 220, 120, 0.15); color: #7fe0a0; }
+  .item button { flex: none; }
+</style>
+</head>
+<body>
+  <h1>Search lyrics</h1>
+  <div id="song"></div>
+  <form id="form">
+    <input id="q" placeholder="Song title and artist" autofocus>
+    <button class="primary" type="submit">Search</button>
+  </form>
+  <div id="bar">
+    <span id="status"></span>
+    <button class="ghost" id="auto" title="Forget your choice and let YMP pick lyrics again">Back to automatic</button>
+  </div>
+  <div id="results"></div>
+<script>
+  const { ipcRenderer } = require('electron');
+
+  let song = null;
+  let searchId = 0;
+  const el = (id) => document.getElementById(id);
+
+  function clock(s) {
+    s = Math.max(0, Math.round(s));
+    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  }
+
+  function badge(text, cls) {
+    const b = document.createElement('span');
+    b.className = 'badge' + (cls ? ' ' + cls : '');
+    b.textContent = text;
+    return b;
+  }
+
+  function setSong(s) {
+    song = s;
+    if (!song) {
+      el('song').textContent = 'Nothing is playing. Start a song in YMP first.';
+      el('auto').style.display = 'none';
+      return;
+    }
+    el('song').textContent = `For: ${song.title} – ${song.artist}${song.duration ? ' (' + clock(song.duration) + ')' : ''}`;
+    el('auto').style.display = song.picked ? '' : 'none';
+    el('q').value = `${song.title} ${song.artist}`;
+    search();
+  }
+
+  async function search() {
+    const id = ++searchId;
+    const q = el('q').value.trim();
+    el('results').textContent = '';
+    if (!q) return;
+    el('status').textContent = 'Searching LRCLIB…';
+    const list = await ipcRenderer.invoke('lrc-search', q);
+    if (id !== searchId) return;
+    if (list === null) {
+      el('status').textContent = 'Could not reach LRCLIB. Check your connection and try again.';
+      return;
+    }
+    if (!list.length) {
+      el('status').textContent = 'No results. Try fewer words, for example only the song title.';
+      return;
+    }
+    el('status').textContent = `${list.length} result${list.length === 1 ? '' : 's'}. Synced lyrics move with the song; plain ones do not.`;
+    if (song && song.duration) {
+      list.sort((a, b) => (b.synced - a.synced) || (Math.abs(a.duration - song.duration) - Math.abs(b.duration - song.duration)));
+    }
+    for (const r of list) el('results').appendChild(item(r));
+  }
+
+  function item(r) {
+    const row = document.createElement('div');
+    row.className = 'item' + (song && song.picked === r.id ? ' picked' : '');
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const name = document.createElement('div');
+    name.className = 'name';
+    name.textContent = r.track || 'Untitled';
+    const sub = document.createElement('div');
+    sub.className = 'sub';
+    sub.textContent = [r.artist, r.album, r.duration ? clock(r.duration) : ''].filter(Boolean).join(' · ');
+    const preview = document.createElement('div');
+    preview.className = 'preview';
+    if (r.instrumental) preview.appendChild(badge('Instrumental'));
+    else if (r.synced) preview.appendChild(badge('Synced', 'synced'));
+    else if (r.plain) preview.appendChild(badge('Plain'));
+    if (song && song.duration && r.duration && Math.abs(r.duration - song.duration) <= 3) {
+      preview.appendChild(badge('Same length', 'close'));
+    }
+    preview.appendChild(document.createTextNode(r.preview || ''));
+    meta.append(name, sub, preview);
+
+    const use = document.createElement('button');
+    use.className = song && song.picked === r.id ? 'primary' : 'ghost';
+    use.textContent = song && song.picked === r.id ? 'In use' : 'Use these';
+    use.disabled = !song;
+    use.addEventListener('click', async () => {
+      use.textContent = 'Loading…';
+      const res = await ipcRenderer.invoke('lrc-pick', { key: song.key, songKey: song.songKey, id: r.id });
+      if (res.error) {
+        use.textContent = 'Use these';
+        el('status').textContent = res.error;
+        return;
+      }
+      song.picked = r.id;
+      el('auto').style.display = '';
+      el('status').textContent = 'Done. YMP will use these lyrics for this song from now on.';
+      document.querySelectorAll('.item').forEach((n) => n.classList.remove('picked'));
+      document.querySelectorAll('.item button').forEach((b) => { b.className = 'ghost'; b.textContent = 'Use these'; });
+      row.classList.add('picked');
+      use.className = 'primary';
+      use.textContent = 'In use';
+    });
+
+    row.append(meta, use);
+    return row;
+  }
+
+  el('form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    search();
+  });
+
+  el('auto').addEventListener('click', async () => {
+    if (!song) return;
+    await ipcRenderer.invoke('lrc-auto', { key: song.key });
+    song.picked = null;
+    el('auto').style.display = 'none';
+    el('status').textContent = 'Back to automatic. YMP is loading lyrics again.';
+    document.querySelectorAll('.item').forEach((n) => n.classList.remove('picked'));
+    document.querySelectorAll('.item button').forEach((b) => { b.className = 'ghost'; b.textContent = 'Use these'; });
+  });
+
+  ipcRenderer.on('lrc-song', (_e, s) => setSong(s));
+  ipcRenderer.invoke('lrc-search-init').then(setSong);
+</script>
+</body>
+</html>
