@@ -45,6 +45,7 @@ let pendingDur = 0;
 
 let resume = null;
 let resumeDone = false;
+let resumeSince = 0;
 
 let settings = {};
 let vizMode = 'off';
@@ -183,6 +184,7 @@ function applySettings(s) {
 ipcRenderer.invoke('get-resume').then((s) => {
   s = s || {};
   resume = s.url ? s : null;
+  resumeSince = Date.now();
   if (!resume) resumeDone = true;
   applySettings(s);
 });
@@ -1275,12 +1277,18 @@ setInterval(() => {
 
   if (!resumeDone && resume) {
     const savedId = new URL(resume.url).searchParams.get('v');
-    if (currentVideoId() === savedId && video.readyState >= 1) {
+    const id = currentVideoId();
+    if (id === savedId && video.readyState >= 1) {
       video.currentTime = resume.time || 0;
       video.play().catch(() => {});
       resumeDone = true;
+      return;
     }
-    return;
+    if ((id && id !== savedId) || Date.now() - resumeSince > 15000) {
+      resumeDone = true;
+    } else {
+      return;
+    }
   }
 
   const title = document.querySelector('.title.ytmusic-player-bar')?.textContent;

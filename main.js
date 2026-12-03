@@ -394,6 +394,7 @@ function setSleep(mode) {
   } else if (mode === 'off') {
     sendCommand('sleep-cancel');
   } else {
+    sendCommand('sleep-cancel');
     const ms = Number(mode) * 60000;
     sleepEnd = Date.now() + ms;
     sleepTimer = setTimeout(() => {
@@ -771,7 +772,7 @@ ipcMain.on('song-update', (_e, song) => {
     }
     const paused = {
       details: title,
-      state: `Paused · ${artist}`,
+      state: `Paused · ${artist}`.slice(0, 128),
       instance: false,
     };
     if (song.image) paused.assets = { large_image: song.image, large_text: title };
