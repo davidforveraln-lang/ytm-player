@@ -7,19 +7,24 @@
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; user-select: none; font-family: Roboto, Arial, sans-serif; }
   body { position: relative; }
   #bar { height: 36px; display: flex; align-items: center; -webkit-app-region: drag; }
-  #settings { -webkit-app-region: no-drag; margin-left: 8px; height: 26px; padding: 0 12px; background: #000; color: #fff; border: none; border-radius: 6px; font-size: 13px; cursor: pointer; }
-  #settings:hover { background: #1f1f1f; }
-  #viz { position: absolute; left: 110px; top: 6px; width: calc(100% - 270px); height: 24px; pointer-events: none; }
+  #settings, #wrapped { -webkit-app-region: no-drag; margin-left: 8px; height: 26px; padding: 0 12px; background: #000; color: #fff; border: none; border-radius: 6px; font-size: 13px; cursor: pointer; }
+  #wrapped { margin-left: 2px; }
+  #settings:hover, #wrapped:hover { background: #1f1f1f; }
+  #viz { position: absolute; left: 190px; top: 6px; width: calc(100% - 350px); height: 24px; pointer-events: none; }
 </style>
 </head>
 <body>
-  <div id="bar"><button id="settings">Settings</button></div>
+  <div id="bar"><button id="settings">Settings</button><button id="wrapped">Wrapped</button></div>
   <canvas id="viz"></canvas>
   <script>
     const { ipcRenderer } = require('electron');
 
     document.getElementById('settings').addEventListener('click', () => {
       ipcRenderer.send('open-settings');
+    });
+
+    document.getElementById('wrapped').addEventListener('click', () => {
+      ipcRenderer.send('open-wrapped');
     });
 
     const canvas = document.getElementById('viz');

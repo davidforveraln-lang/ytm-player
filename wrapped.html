@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>YMP Wrapped</title>
+<style>
+  :root { --bg: #0f0f0f; --card: #181818; --line: rgba(255, 255, 255, 0.08); --dim: rgba(255, 255, 255, 0.6); --faint: rgba(255, 255, 255, 0.35); --accent: #ff0033; --accent2: #ff7a45; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: #fff; font-family: Roboto, Arial, sans-serif; user-select: none; }
+  body { padding: 18px 22px 30px; }
+  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+  h1 { margin: 0; font-size: 20px; flex: 1; }
+  .seg { display: flex; background: #242424; border-radius: 999px; padding: 3px; }
+  .seg button { border: 0; background: transparent; color: var(--dim); padding: 7px 16px; border-radius: 999px; cursor: pointer; font-size: 13px; }
+  .seg button.active { background: #fff; color: #000; font-weight: 600; }
+  .nav { display: flex; align-items: center; gap: 6px; }
+  .nav button { width: 30px; height: 30px; border: 1px solid var(--line); background: transparent; color: #fff; border-radius: 50%; cursor: pointer; font-size: 13px; }
+  .nav button:hover:not(:disabled) { background: #242424; }
+  .nav button:disabled { opacity: 0.3; cursor: default; }
+  .nav .label { min-width: 190px; text-align: center; font-size: 14px; font-weight: 600; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; margin-bottom: 14px; }
+  .card h2 { margin: 0 0 12px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--dim); font-weight: 600; }
+  .hero { background: linear-gradient(135deg, #3a0614 0%, #1c0a10 55%, #181818 100%); border-color: rgba(255, 0, 51, 0.25); padding: 22px 24px; }
+  .hero .big { font-size: 46px; font-weight: 800; line-height: 1.05; }
+  .hero .sub { color: var(--dim); font-size: 14px; margin-top: 4px; }
+  .hero .cmp { font-size: 13px; margin-top: 10px; }
+  .up { color: #7fe0a0; }
+  .down { color: #ff8095; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 18px; }
+  .stat { background: rgba(0, 0, 0, 0.25); border-radius: 10px; padding: 10px 12px; }
+  .stat .v { font-size: 20px; font-weight: 700; }
+  .stat .k { font-size: 12px; color: var(--dim); margin-top: 2px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .grid .card { margin-bottom: 14px; }
+  .list { display: flex; flex-direction: column; gap: 4px; }
+  .item { position: relative; display: flex; align-items: center; gap: 12px; padding: 6px 8px; border-radius: 8px; overflow: hidden; }
+  .item .fill { position: absolute; left: 0; top: 0; bottom: 0; background: rgba(255, 0, 51, 0.1); border-radius: 8px; }
+  .item > *:not(.fill) { position: relative; }
+  .rank { width: 20px; text-align: right; color: var(--faint); font-size: 13px; font-variant-numeric: tabular-nums; flex: none; }
+  .item:first-child .rank { color: var(--accent); font-weight: 700; }
+  .thumb { width: 40px; height: 40px; border-radius: 6px; background: #2a2a2a center / cover no-repeat; flex: none; }
+  .thumb.round { border-radius: 50%; }
+  .meta { flex: 1; min-width: 0; }
+  .name { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .by { font-size: 12px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+  .num { font-size: 12px; color: var(--dim); text-align: right; flex: none; font-variant-numeric: tabular-nums; white-space: pre-line; }
+  .chart { display: flex; align-items: flex-end; gap: 3px; height: 150px; padding-top: 6px; }
+  .col { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: stretch; }
+  .bar { background: linear-gradient(180deg, var(--accent2), var(--accent)); border-radius: 4px 4px 1px 1px; min-height: 2px; }
+  .bar.zero { background: rgba(255, 255, 255, 0.08); }
+  .bar.now { background: #fff; }
+  .axis { display: flex; gap: 3px; margin-top: 6px; }
+  .axis span { flex: 1; min-width: 0; text-align: center; font-size: 10px; color: var(--faint); white-space: nowrap; overflow: visible; }
+  .note { font-size: 13px; color: var(--dim); margin-top: 10px; }
+  .facts { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+  .fact { background: #1f1f1f; border-radius: 10px; padding: 12px 14px; }
+  .fact .k { font-size: 12px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.06em; }
+  .fact .v { font-size: 17px; font-weight: 700; margin-top: 6px; }
+  .fact .d { font-size: 12px; color: var(--dim); margin-top: 3px; }
+  .empty { text-align: center; padding: 50px 20px; color: var(--dim); font-size: 15px; line-height: 1.6; }
+  .empty b { color: #fff; font-size: 18px; display: block; margin-bottom: 6px; }
+  footer { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+  footer .info { flex: 1; font-size: 12px; color: var(--faint); min-width: 220px; }
+  .ghost { border: 1px solid var(--line); background: transparent; color: #fff; padding: 7px 14px; border-radius: 999px; cursor: pointer; font-size: 13px; }
+  .ghost:hover { background: #242424; }
+  .ghost.danger:hover { background: rgba(255, 0, 51, 0.15); border-color: rgba(255, 0, 51, 0.4); }
+  @media (max-width: 820px) { .grid, .facts { grid-template-columns: 1fr; } .stats { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body>
+  <header>
+    <h1>Wrapped</h1>
+    <div class="seg" id="periods">
+      <button data-p="week">Week</button>
+      <button data-p="month">Month</button>
+      <button data-p="year">Year</button>
+      <button data-p="all">All time</button>
+    </div>
+    <div class="nav">
+      <button id="prev" title="Earlier">◀</button>
+      <span class="label" id="label"></span>
+      <button id="next" title="Later">▶</button>
+    </div>
+  </header>
+  <div id="root"></div>
+  <footer>
+    <span class="info" id="info">Saved only on this PC. Nothing is uploaded.</span>
+    <button class="ghost" id="folder">Open data folder</button>
+    <button class="ghost" id="export">Export CSV…</button>
+    <button class="ghost danger" id="clear">Clear history…</button>
+  </footer>
+<script>
+  const { ipcRenderer } = require('electron');
+
+  const PREV_WORD = { week: 'last week', month: 'last month', year: 'last year' };
+  const IMAGE_OK = /^https:\/\/[^/]*(ytimg\.com|ggpht\.com|googleusercontent\.com)\//;
+  let period = 'week';
+  let offset = 0;
+  let loading = 0;
+
+  function h(tag, cls, text) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+
+  function dur(secs) {
+    secs = Math.round(secs);
+    if (secs < 60) return `${secs}s`;
+    const m = Math.round(secs / 60);
+    if (m < 60) return `${m} min`;
+    const hh = Math.floor(m / 60);
+    const mm = m % 60;
+    return mm ? `${hh}h ${mm}m` : `${hh}h`;
+  }
+
+  function plural(n, word) {
+    return `${n.toLocaleString('en-US')} ${word}${n === 1 ? '' : 's'}`;
+  }
+
+  function thumb(url, round) {
+    const t = h('div', 'thumb' + (round ? ' round' : ''));
+    if (url && IMAGE_OK.test(url)) t.style.backgroundImage = `url("${url.replace(/"/g, '')}")`;
+    return t;
+  }
+
+  function hourName(i) {
+    const suffix = i < 12 ? 'AM' : 'PM';
+    const n = i % 12 === 0 ? 12 : i % 12;
+    return `${n} ${suffix}`;
+  }
+
+  function compare(cur, prev) {
+    if (!prev || !prev.secs) return null;
+    const pct = Math.round(((cur - prev.secs) / prev.secs) * 100);
+    if (pct === 0) return { text: `Same as ${PREV_WORD[period]}`, cls: '' };
+    return { text: `${pct > 0 ? '▲' : '▼'} ${Math.abs(pct)}% vs ${PREV_WORD[period]} (${dur(prev.secs)})`, cls: pct > 0 ? 'up' : 'down' };
+  }
+
+  function listCard(title, rows, render) {
+    const card = h('section', 'card');
+    card.appendChild(h('h2', '', title));
+    const list = h('div', 'list');
+    const max = rows.length ? Math.max(...rows.map((r) => r.secs)) : 1;
+    rows.forEach((r, i) => {
+      const item = h('div', 'item');
+      const fill = h('div', 'fill');
+      fill.style.width = `${Math.max(2, (r.secs / max) * 100)}%`;
+      item.append(fill, h('span', 'rank', String(i + 1)));
+      render(item, r);
+      list.appendChild(item);
+    });
+    if (!rows.length) list.appendChild(h('div', 'note', 'Nothing yet.'));
+    card.appendChild(list);
+    return card;
+  }
+
+  function barChart(title, labels, values, note, highlight) {
+    const card = h('section', 'card');
+    card.appendChild(h('h2', '', title));
+    const chart = h('div', 'chart');
+    const axis = h('div', 'axis');
+    const max = Math.max(1, ...values);
+    const step = Math.ceil(labels.length / 12);
+    values.forEach((v, i) => {
+      const col = h('div', 'col');
+      const bar = h('div', 'bar' + (v ? '' : ' zero') + (i === highlight ? ' now' : ''));
+      bar.style.height = v ? `${Math.max(3, (v / max) * 100)}%` : '2px';
+      col.title = `${labels[i]}: ${v ? dur(v) : 'nothing'}`;
+      col.appendChild(bar);
+      chart.appendChild(col);
+      axis.appendChild(h('span', '', i % step === 0 ? labels[i] : ''));
+    });
+    card.append(chart, axis);
+    if (note) card.appendChild(h('div', 'note', note));
+    return card;
+  }
+
+  function fact(key, value, detail) {
+    const f = h('div', 'fact');
+    f.append(h('div', 'k', key), h('div', 'v', value));
+    if (detail) f.appendChild(h('div', 'd', detail));
+    return f;
+  }
+
+  function render(d) {
+    period = d.period;
+    offset = d.offset;
+    document.querySelectorAll('#periods button').forEach((b) => b.classList.toggle('active', b.dataset.p === period));
+    document.getElementById('label').textContent = d.label;
+    document.getElementById('prev').disabled = !d.canPrev;
+    document.getElementById('next').disabled = !d.canNext;
+    document.querySelector('.nav').style.visibility = period === 'all' ? 'hidden' : 'visible';
+    document.getElementById('info').textContent = `Saved only on this PC, nothing is uploaded. File: ${d.file}`;
+
+    const root = document.getElementById('root');
+    root.textContent = '';
+
+    if (!d.hasHistory || d.empty) {
+      const card = h('section', 'card empty');
+      card.appendChild(h('b', '', d.hasHistory ? 'No listening in this period' : 'Nothing here yet'));
+      card.appendChild(document.createTextNode(
+        d.hasHistory
+          ? 'Try another week or month with the arrows above.'
+          : 'Play some music in YMP. Every song you listen to for at least 10 seconds is counted here.'
+      ));
+      root.appendChild(card);
+      return;
+    }
+
+    const t = d.totals;
+    const hero = h('section', 'card hero');
+    hero.append(h('div', 'big', dur(t.secs)), h('div', 'sub', 'of music listened'));
+    const cmp = compare(t.secs, d.previous);
+    if (cmp) hero.appendChild(h('div', 'cmp ' + cmp.cls, cmp.text));
+    const stats = h('div', 'stats');
+    for (const [v, k] of [
+      [t.plays.toLocaleString('en-US'), 'plays'],
+      [t.tracks.toLocaleString('en-US'), 'different songs'],
+      [t.artists.toLocaleString('en-US'), 'different artists'],
+      [dur(d.avgPerDay), 'per day on average'],
+    ]) {
+      const s = h('div', 'stat');
+      s.append(h('div', 'v', v), h('div', 'k', k));
+      stats.appendChild(s);
+    }
+    hero.appendChild(stats);
+    root.appendChild(hero);
+
+    const grid = h('div', 'grid');
+    grid.appendChild(listCard('Top artists', d.topArtists, (item, a) => {
+      const meta = h('div', 'meta');
+      meta.append(h('div', 'name', a.name), h('div', 'by', plural(a.plays, 'play')));
+      item.append(thumb(a.img, true), meta, h('span', 'num', dur(a.secs)));
+    }));
+    grid.appendChild(listCard('Top tracks', d.topTracks, (item, s) => {
+      const meta = h('div', 'meta');
+      meta.append(h('div', 'name', s.title), h('div', 'by', s.artist));
+      item.append(thumb(s.img, false), meta, h('span', 'num', `${plural(s.plays, 'play')}\n${dur(s.secs)}`));
+    }));
+    root.appendChild(grid);
+
+    const tl = d.timeline;
+    let highlight = -1;
+    if (offset === 0 && period === 'week') highlight = (new Date().getDay() + 6) % 7;
+    if (offset === 0 && period === 'month') highlight = new Date().getDate() - 1;
+    if (offset === 0 && period === 'year') highlight = new Date().getMonth();
+    const peakIdx = tl.values.indexOf(Math.max(...tl.values));
+    root.appendChild(barChart(
+      'Listening over time', tl.labels, tl.values,
+      tl.values[peakIdx] ? `Busiest: ${tl.labels[peakIdx]} with ${dur(tl.values[peakIdx])}. The white bar is today.` : '',
+      highlight,
+    ));
+
+    const peakHour = d.hours.indexOf(Math.max(...d.hours));
+    root.appendChild(barChart(
+      'Time of day',
+      d.hours.map((_, i) => (i % 3 === 0 ? hourName(i) : '')),
+      d.hours,
+      d.hours[peakHour] ? `You listen most around ${hourName(peakHour)}.` : '',
+      -1,
+    ));
+
+    const facts = h('section', 'card');
+    facts.appendChild(h('h2', '', 'Highlights'));
+    const box = h('div', 'facts');
+    if (d.topDay) box.appendChild(fact('Biggest day', d.topDay.label, `${dur(d.topDay.secs)} of music`));
+    box.appendChild(fact('Longest streak', plural(d.streak, 'day'), 'in a row with music'));
+    if (d.replay) box.appendChild(fact('On repeat', d.replay.title, `${d.replay.artist}, played ${d.replay.count} times in one day`));
+    box.appendChild(fact(
+      'New artists',
+      d.discoveries.count ? plural(d.discoveries.count, 'artist') : 'None',
+      d.discoveries.count ? `First heard here: ${d.discoveries.names.join(', ')}${d.discoveries.count > d.discoveries.names.length ? '…' : ''}` : 'Every artist was one you already knew',
+    ));
+    facts.appendChild(box);
+    root.appendChild(facts);
+
+    if (d.topAlbums.length) {
+      root.appendChild(listCard('Top albums', d.topAlbums, (item, a) => {
+        const meta = h('div', 'meta');
+        meta.append(h('div', 'name', a.title), h('div', 'by', a.artist));
+        item.append(thumb(a.img, false), meta, h('span', 'num', dur(a.secs)));
+      }));
+    }
+  }
+
+  async function load(p, o) {
+    const id = ++loading;
+    const d = await ipcRenderer.invoke('wrapped-get', { period: p, offset: o });
+    if (id === loading) render(d);
+  }
+
+  document.querySelectorAll('#periods button').forEach((b) => {
+    b.addEventListener('click', () => load(b.dataset.p, 0));
+  });
+  document.getElementById('prev').addEventListener('click', () => load(period, offset - 1));
+  document.getElementById('next').addEventListener('click', () => load(period, offset + 1));
+  document.getElementById('folder').addEventListener('click', () => ipcRenderer.send('wrapped-folder'));
+  document.getElementById('export').addEventListener('click', async () => {
+    const r = await ipcRenderer.invoke('wrapped-export');
+    if (r.ok) document.getElementById('info').textContent = `Exported ${plural(r.count, 'play')}.`;
+    else if (r.error) document.getElementById('info').textContent = r.error;
+  });
+  document.getElementById('clear').addEventListener('click', async () => {
+    const r = await ipcRenderer.invoke('wrapped-clear');
+    if (r.ok) load(period, 0);
+    else if (r.error) document.getElementById('info').textContent = r.error;
+  });
+
+  ipcRenderer.on('wrapped-changed', () => {
+    if (offset === 0) load(period, 0);
+  });
+
+  load('week', 0);
+</script>
+</body>
+</html>

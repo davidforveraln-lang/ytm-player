@@ -28,8 +28,6 @@
   .ghost { border: 1px solid var(--line); background: transparent; color: #fff; padding: 7px 14px; border-radius: 999px; cursor: pointer; font-size: 13px; }
   .ghost:hover { background: #242424; }
   .ghost:disabled { opacity: 0.4; cursor: default; background: transparent; }
-  .field { width: 200px; background: #242424; color: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; font-size: 13px; outline: none; user-select: text; }
-  .field:focus { border-color: var(--accent); }
   .buttons { align-items: center; justify-content: flex-end; }
 </style>
 </head>
@@ -85,14 +83,9 @@
       { type: 'toggle', label: 'Discord: Listen button', hint: 'Other people see it, you do not', key: 'discordButton', value: (m) => on(m, 'discordButton') },
       { type: 'toggle', label: 'Discord: Paused status', key: 'discordPaused', value: (m) => on(m, 'discordPaused') },
     ]],
-    ['ListenBrainz', [
-      { type: 'toggle', label: 'Send listens to ListenBrainz', key: 'lbOn', value: (m) => m.lb.on, hint: lbStatusText },
-      { type: 'token', label: 'User token', hint: 'Copy it from your ListenBrainz settings page' },
-      {
-        type: 'buttons', label: 'Account',
-        hint: (m) => [m.lb.last ? `Last sent: ${m.lb.last}` : '', m.lb.queued ? `${m.lb.queued} waiting to send` : ''].filter(Boolean).join(' · '),
-        buttons: [['Get my token…', 'lb-site'], ['Open my profile…', 'lb-profile', (m) => !m.lb.user]],
-      },
+    ['Wrapped', [
+      { type: 'toggle', label: 'Track my listening', hint: 'Saved only on this PC, nothing is uploaded', key: 'statsOn', value: (m) => on(m, 'statsOn') },
+      { type: 'buttons', label: 'Your stats', hint: 'Hours, top artists and top tracks by week, month and year', buttons: [['Open Wrapped…', 'wrapped']] },
     ]],
     ['Window and taskbar', [
       { type: 'toggle', label: 'Song progress on taskbar icon', key: 'taskbarProgress', value: (m) => on(m, 'taskbarProgress') },
@@ -103,16 +96,6 @@
       { type: 'buttons', label: 'Troubleshooting', hint: 'Shows which YouTube parts YMP can find', buttons: [['Check YouTube layout…', 'diagnose']] },
     ]],
   ];
-
-  function lbStatusText(m) {
-    const lb = m.lb;
-    if (!lb.hasToken) return 'Not connected. Paste your token below.';
-    if (lb.status === 'checking') return 'Checking your token…';
-    if (lb.status === 'invalid') return 'Token was rejected. Paste it again.';
-    if (lb.status === 'offline') return 'Cannot reach ListenBrainz. Listens are saved and sent later.';
-    if (lb.status === 'ok') return `Connected as ${lb.user}. A song counts after half of it (or 4 minutes) plays.`;
-    return '';
-  }
 
   const updaters = [];
   let model = null;
@@ -182,35 +165,6 @@
         sel.disabled = !!resolve(def.disabled);
       });
       row.appendChild(sel);
-    } else if (def.type === 'token') {
-      const box = document.createElement('div');
-      box.className = 'buttons';
-      const input = document.createElement('input');
-      input.type = 'password';
-      input.className = 'field';
-      input.spellcheck = false;
-      input.autocomplete = 'off';
-      const save = document.createElement('button');
-      save.className = 'ghost';
-      save.textContent = 'Save';
-      const remove = document.createElement('button');
-      remove.className = 'ghost';
-      remove.textContent = 'Remove';
-      const submit = () => {
-        const value = input.value.trim();
-        if (!value) return;
-        ipcRenderer.send('settings-action', { action: 'lb-token', value });
-        input.value = '';
-      };
-      save.addEventListener('click', submit);
-      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
-      remove.addEventListener('click', () => ipcRenderer.send('settings-action', { action: 'lb-clear' }));
-      update.push(() => {
-        input.placeholder = model.lb.hasToken ? 'Saved (paste to replace)' : 'Paste your token';
-        remove.disabled = !model.lb.hasToken;
-      });
-      box.append(input, save, remove);
-      row.appendChild(box);
     } else if (def.type === 'buttons') {
       const box = document.createElement('div');
       box.className = 'buttons';

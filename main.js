@@ -1,7 +1,7 @@
 const {
   app, BrowserWindow, WebContentsView, ipcMain, Menu, Notification, Tray,
   globalShortcut, nativeImage, nativeTheme, net, screen, session, shell,
-  dialog, clipboard, safeStorage,
+  dialog, clipboard, powerMonitor,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -70,6 +70,18 @@ function saveState(partial) {
   stateCache = { ...loadState(), ...partial };
   try {
     fs.writeFileSync(stateFile, JSON.stringify(stateCache));
+  } catch (e) {
+    console.error('Could not save state:', e.message);
+  }
+}
+
+function removeStateKeys(keys) {
+  const s = loadState();
+  if (!keys.some((k) => k in s)) return;
+  for (const k of keys) delete s[k];
+  stateCache = s;
+  try {
+    fs.writeFileSync(stateFile, JSON.stringify(s));
   } catch (e) {
     console.error('Could not save state:', e.message);
   }
@@ -207,16 +219,8 @@ function sendCommand(cmd) {
   sendToView('command', cmd);
 }
 
-function publicState() {
-  const s = loadState();
-  delete s.lbToken;
-  delete s.lbTokenEnc;
-  delete s.lbQueue;
-  return s;
-}
-
 function pushSettings() {
-  sendToView('settings', publicState());
+  sendToView('settings', loadState());
 }
 
 function setting(partial) {
@@ -314,6 +318,7 @@ function updateTray() {
       { label: 'Previous', click: () => sendCommand('prev') },
       { type: 'separator' },
       { label: 'Mini player', type: 'checkbox', checked: alive(miniWin), click: (item) => setMini(item.checked) },
+      { label: 'Wrapped…', click: openWrapped },
       { label: 'Settings…', click: openSettings },
       { type: 'separator' },
       { label: 'Quit', click: () => { quitting = true; app.quit(); } },
@@ -657,7 +662,7 @@ function settingsModel() {
   const s = loadState();
   const key = songKey(lastSong);
   return {
-    state: publicState(),
+    state: loadState(),
     vizMode: currentVizMode(s),
     eqOn: normalizeEq(s.eqParams).on,
     eqPreset: (s.eqUi && s.eqUi.preset) || 'flat',
@@ -677,7 +682,6 @@ function settingsModel() {
     song: key ? { title: lastSong.title, artist: lastSong.artist } : null,
     songOffset: songOffsetFor(s, key),
     mini: alive(miniWin),
-    lb: lbModel(),
   };
 }
 
@@ -719,10 +723,7 @@ ipcMain.on('settings-action', (_e, { action, value }) => {
   else if (action === 'search-lyrics') openLyricsSearch();
   else if (action === 'diagnose') sendCommand('diagnose');
   else if (action === 'mini') setMini(!!value);
-  else if (action === 'lb-token') lbSetToken(value);
-  else if (action === 'lb-clear') lbClear();
-  else if (action === 'lb-site') shell.openExternal(LB_TOKEN_SITE);
-  else if (action === 'lb-profile' && lbUser) shell.openExternal(`https://listenbrainz.org/user/${encodeURIComponent(lbUser)}/`);
+  else if (action === 'wrapped') openWrapped();
 });
 
 function miniPosition() {
@@ -1279,11 +1280,12 @@ ipcMain.handle('lrc-auto', (_e, { key }) => {
   return { ok: true };
 });
 
-ipcMain.handle('get-resume', () => publicState());
+ipcMain.handle('get-resume', () => loadState());
 ipcMain.handle('fetch-image', (_e, url) => fetchImageBuffer(url));
 ipcMain.on('save-state', (_e, state) => saveState(state));
 
 ipcMain.on('open-settings', openSettings);
+ipcMain.on('open-wrapped', openWrapped);
 
 ipcMain.on('viz-data', (_e, data) => {
   if (alive(win)) win.webContents.send('viz-data', data);
@@ -1315,186 +1317,79 @@ ipcMain.on('diagnose-result', async (_e, report) => {
   if (response === 0) clipboard.writeText(`YMP layout check\n${text}`);
 });
 
-const LB_API = 'https://api.listenbrainz.org/1';
-const LB_QUEUE_MAX = 500;
-const LB_TOKEN_SITE = 'https://listenbrainz.org/settings/';
-let lbUser = null;
-let lbStatus = 'none';
-let lbLast = '';
-let lbPlay = null;
-let lbFlushing = false;
+const historyFile = path.join(app.getPath('userData'), 'history.jsonl');
+const DAY = 86400;
+let history = null;
+let historyFirst = Infinity;
+let playNow = null;
+let wrappedWin = null;
 
-function lbToken() {
-  const s = loadState();
-  if (s.lbTokenEnc && safeStorage.isEncryptionAvailable()) {
+function loadHistory() {
+  if (!history) {
+    history = [];
     try {
-      return safeStorage.decryptString(Buffer.from(s.lbTokenEnc, 'base64'));
-    } catch {
-      return '';
-    }
-  }
-  return s.lbToken || '';
-}
-
-function lbStoreToken(token) {
-  if (!token) {
-    saveState({ lbToken: null, lbTokenEnc: null });
-  } else if (safeStorage.isEncryptionAvailable()) {
-    saveState({ lbTokenEnc: safeStorage.encryptString(token).toString('base64'), lbToken: null });
-  } else {
-    saveState({ lbToken: token, lbTokenEnc: null });
-  }
-}
-
-async function lbRequest(pathname, body) {
-  const token = lbToken();
-  if (!token) return { status: 0 };
-  try {
-    const res = await net.fetch(LB_API + pathname, {
-      method: body ? 'POST' : 'GET',
-      headers: {
-        Authorization: `Token ${token}`,
-        'Content-Type': 'application/json',
-        'User-Agent': `YMP/${app.getVersion()}`,
-      },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    let json = null;
-    try {
-      json = await res.json();
+      for (const line of fs.readFileSync(historyFile, 'utf8').split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          const e = JSON.parse(line);
+          if (e && e.t && e.s && e.ti && e.ar) {
+            history.push(e);
+            historyFirst = Math.min(historyFirst, e.t);
+          }
+        } catch {}
+      }
     } catch {}
-    return { status: res.status, json };
-  } catch (e) {
-    return { status: -1, error: e.message };
   }
+  return history;
 }
 
-async function lbCheck() {
-  if (!lbToken()) {
-    lbStatus = 'none';
-    lbUser = null;
-    refreshUi();
-    return;
+function smallCover(url) {
+  return url ? url.replace(/=w\d+-h\d+.*$/, '=w120-h120') : '';
+}
+
+function recordPlay(p) {
+  if (!p || p.off || loadState().statsOn === false) return;
+  let secs = p.played + (p.playingSince ? (Date.now() - p.playingSince) / 1000 : 0);
+  if (p.duration) secs = Math.min(secs, p.duration + 5);
+  secs = Math.round(secs);
+  if (secs < 10 || !p.title || !p.artist) return;
+  const e = { t: p.startedAt, s: secs, d: Math.round(p.duration || 0), ti: p.title, ar: p.artist };
+  if (p.album) e.al = p.album;
+  if (p.image) e.img = p.image;
+  loadHistory().push(e);
+  historyFirst = Math.min(historyFirst, e.t);
+  try {
+    fs.appendFileSync(historyFile, JSON.stringify(e) + '\n');
+  } catch (err) {
+    console.error('Could not save listening history:', err.message);
   }
-  lbStatus = 'checking';
-  refreshUi();
-  const r = await lbRequest('/validate-token');
-  if (r.status === 200 && r.json && r.json.valid) {
-    lbStatus = 'ok';
-    lbUser = r.json.user_name || null;
-    console.log('[listenbrainz] connected as', lbUser);
-    lbFlush();
-  } else if (r.status === 200 || r.status === 400 || r.status === 401) {
-    lbStatus = 'invalid';
-    lbUser = null;
-    console.error('[listenbrainz] token rejected');
-  } else {
-    lbStatus = 'offline';
-    console.error('[listenbrainz] could not reach ListenBrainz (' + (r.error || r.status) + '), will retry');
-  }
-  refreshUi();
+  if (alive(wrappedWin)) wrappedWin.webContents.send('wrapped-changed');
 }
 
-function lbEnabled() {
-  return loadState().lbOn !== false && lbStatus !== 'invalid' && !!lbToken();
-}
-
-function lbMeta(p) {
-  const info = {
-    media_player: 'YMP',
-    submission_client: 'YMP',
-    submission_client_version: app.getVersion(),
-    music_service: 'music.youtube.com',
-    music_service_name: 'YouTube Music',
-  };
-  if (p.url) info.origin_url = p.url;
-  if (p.duration) info.duration_ms = Math.round(p.duration * 1000);
-  const meta = { artist_name: p.artist, track_name: cleanTitle(p.title) || p.title, additional_info: info };
-  if (p.album) meta.release_name = p.album;
-  return meta;
-}
-
-async function lbFlush() {
-  if (lbFlushing || !lbToken() || lbStatus === 'invalid') return;
-  const queue = loadState().lbQueue || [];
-  if (!queue.length) return;
-  lbFlushing = true;
-  const batch = queue.slice(0, 100);
-  const r = await lbRequest('/submit-listens', {
-    listen_type: batch.length === 1 ? 'single' : 'import',
-    payload: batch,
-  });
-  lbFlushing = false;
-  if (r.status === 200 || r.status === 400) {
-    saveState({ lbQueue: (loadState().lbQueue || []).slice(batch.length) });
-    if (r.status === 200) {
-      if (lbStatus === 'offline') lbStatus = 'ok';
-      console.log(`[listenbrainz] sent ${batch.length} listen${batch.length === 1 ? '' : 's'}`);
-    } else {
-      console.error('[listenbrainz] listen rejected and dropped:', r.json && r.json.error);
-    }
-    refreshUi();
-    if ((loadState().lbQueue || []).length) lbFlush();
-    return;
-  }
-  if (r.status === 401) {
-    lbStatus = 'invalid';
-    console.error('[listenbrainz] token rejected');
-  } else {
-    lbStatus = 'offline';
-    console.error('[listenbrainz] send failed (' + (r.error || r.status) + '), will retry');
-  }
-  refreshUi();
-}
-
-function lbNowPlaying(p) {
-  if (!lbEnabled() || lbStatus !== 'ok' || !p.title || !p.artist) return;
-  lbRequest('/submit-listens', {
-    listen_type: 'playing_now',
-    payload: [{ track_metadata: lbMeta(p) }],
-  }).then((r) => {
-    if (r.status !== 200) console.error('[listenbrainz] now playing failed:', r.error || r.status);
-  });
-}
-
-function lbCheckThreshold() {
-  const p = lbPlay;
-  if (!p || p.submitted || !lbEnabled() || !p.title || !p.artist) return;
-  if (!p.duration || p.duration < 30) return;
-  const played = p.played + (p.playingSince ? (Date.now() - p.playingSince) / 1000 : 0);
-  if (played < Math.min(240, p.duration / 2)) return;
-  p.submitted = true;
-  const listen = { listened_at: p.startedAt, track_metadata: lbMeta(p) };
-  saveState({ lbQueue: [...(loadState().lbQueue || []), listen].slice(-LB_QUEUE_MAX) });
-  lbLast = `${listen.track_metadata.track_name} – ${p.artist}`;
-  refreshUi();
-  lbFlush();
-}
-
-function lbTrack(song) {
+function trackPlay(song) {
   const now = Date.now();
   const key = songKey(song);
-  const p = lbPlay;
+  const p = playNow;
   const prevPos = p ? p.pos + (p.paused ? 0 : (now - p.posAt) / 1000) : 0;
   const restarted = p && p.key === key && song.elapsed < 5 && prevPos - song.elapsed > 20;
 
   if (!p || p.key !== key || restarted) {
-    lbPlay = {
+    recordPlay(p);
+    playNow = {
       key,
+      off: loadState().statsOn === false,
       title: song.title,
       artist: song.artist,
       album: song.album || '',
+      image: smallCover(song.image),
       duration: song.duration || 0,
-      url: song.url,
       startedAt: Math.floor(now / 1000 - (song.elapsed || 0)),
       played: 0,
       playingSince: song.paused ? null : now,
-      submitted: false,
       pos: song.elapsed || 0,
       posAt: now,
       paused: song.paused,
     };
-    if (!song.paused) lbNowPlaying(lbPlay);
     return;
   }
 
@@ -1503,42 +1398,335 @@ function lbTrack(song) {
     p.playingSince = null;
   } else if (!song.paused && !p.playingSince) {
     p.playingSince = now;
-    lbNowPlaying(p);
   }
   if (song.duration) p.duration = song.duration;
   if (song.album) p.album = song.album;
-  if (song.url) p.url = song.url;
+  if (song.image) p.image = smallCover(song.image);
   p.pos = song.elapsed || 0;
   p.posAt = now;
   p.paused = song.paused;
-  lbCheckThreshold();
 }
 
-function lbModel() {
-  const s = loadState();
+function finishPlay() {
+  recordPlay(playNow);
+  playNow = null;
+}
+
+function pausePlayClock() {
+  if (playNow && playNow.playingSince) {
+    playNow.played += (Date.now() - playNow.playingSince) / 1000;
+    playNow.playingSince = null;
+  }
+}
+
+function resumePlayClock() {
+  if (playNow && !playNow.playingSince && lastSong && !lastSong.paused) playNow.playingSince = Date.now();
+}
+
+const fmtDay = (d) => d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function periodRange(period, offset) {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = now.getMonth();
+  let start;
+  let end;
+  let label;
+  if (period === 'week') {
+    const dow = (now.getDay() + 6) % 7;
+    start = new Date(y, m, now.getDate() - dow + offset * 7);
+    end = new Date(start.getFullYear(), start.getMonth(), start.getDate() + 7);
+    const last = new Date(end.getFullYear(), end.getMonth(), end.getDate() - 1);
+    label = `${fmtDay(start)} – ${fmtDay(last)}, ${last.getFullYear()}`;
+  } else if (period === 'month') {
+    start = new Date(y, m + offset, 1);
+    end = new Date(y, m + offset + 1, 1);
+    label = start.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+  } else if (period === 'year') {
+    start = new Date(y + offset, 0, 1);
+    end = new Date(y + offset + 1, 0, 1);
+    label = String(y + offset);
+  } else {
+    const first = Number.isFinite(historyFirst) ? new Date(historyFirst * 1000) : now;
+    start = new Date(first.getFullYear(), first.getMonth(), first.getDate());
+    end = new Date(y, m, now.getDate() + 1);
+    label = 'All time';
+  }
+  return { start: start.getTime() / 1000, end: end.getTime() / 1000, startDate: start, endDate: end, label };
+}
+
+function dayKey(t) {
+  const d = new Date(t * 1000);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+function dayIndex(t, startDate) {
+  const d = new Date(t * 1000);
+  const mid = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  return Math.round((mid - startDate) / 86400000);
+}
+
+function timeline(period, items, r) {
+  let labels;
+  let index;
+  if (period === 'week') {
+    labels = WEEKDAYS.slice();
+    index = (e) => dayIndex(e.t, r.startDate);
+  } else if (period === 'month') {
+    const days = new Date(r.startDate.getFullYear(), r.startDate.getMonth() + 1, 0).getDate();
+    labels = Array.from({ length: days }, (_, i) => String(i + 1));
+    index = (e) => new Date(e.t * 1000).getDate() - 1;
+  } else if (period === 'year') {
+    labels = MONTHS.slice();
+    index = (e) => new Date(e.t * 1000).getMonth();
+  } else {
+    const a = r.startDate;
+    const b = new Date(r.end * 1000 - 1000);
+    const months = (b.getFullYear() - a.getFullYear()) * 12 + b.getMonth() - a.getMonth() + 1;
+    if (months <= 24) {
+      labels = Array.from({ length: months }, (_, i) => {
+        const d = new Date(a.getFullYear(), a.getMonth() + i, 1);
+        return `${MONTHS[d.getMonth()]} ${String(d.getFullYear()).slice(2)}`;
+      });
+      index = (e) => {
+        const d = new Date(e.t * 1000);
+        return (d.getFullYear() - a.getFullYear()) * 12 + d.getMonth() - a.getMonth();
+      };
+    } else {
+      const years = b.getFullYear() - a.getFullYear() + 1;
+      labels = Array.from({ length: years }, (_, i) => String(a.getFullYear() + i));
+      index = (e) => new Date(e.t * 1000).getFullYear() - a.getFullYear();
+    }
+  }
+  const values = new Array(labels.length).fill(0);
+  for (const e of items) {
+    const i = index(e);
+    if (i >= 0 && i < values.length) values[i] += e.s;
+  }
+  return { labels, values };
+}
+
+function trackKeyOf(e) {
+  return `${cleanTitle(e.ti).toLowerCase()}|${e.ar.toLowerCase()}`;
+}
+
+function sumUp(items) {
+  let secs = 0;
+  let plays = 0;
+  const tracks = new Set();
+  const artists = new Set();
+  for (const e of items) {
+    secs += e.s;
+    if (e.s >= 30) plays++;
+    tracks.add(trackKeyOf(e));
+    artists.add(e.ar.toLowerCase());
+  }
+  return { secs, plays, tracks: tracks.size, artists: artists.size };
+}
+
+function buildWrapped(period, offset) {
+  const all = loadHistory();
+  const p = ['week', 'month', 'year', 'all'].includes(period) ? period : 'week';
+  const off = p === 'all' ? 0 : Math.min(0, Math.round(Number(offset) || 0));
+  const r = periodRange(p, off);
+  const items = all.filter((e) => e.t >= r.start && e.t < r.end);
+  const totals = sumUp(items);
+
+  let previous = null;
+  if (p !== 'all') {
+    const pr = periodRange(p, off - 1);
+    previous = sumUp(all.filter((e) => e.t >= pr.start && e.t < pr.end));
+  }
+
+  const artists = new Map();
+  const tracks = new Map();
+  const albums = new Map();
+  const hours = new Array(24).fill(0);
+  const days = new Map();
+  const dayTrack = new Map();
+  for (const e of items) {
+    const ak = e.ar.toLowerCase();
+    const a = artists.get(ak) || { name: e.ar, secs: 0, plays: 0, img: '', top: 0, trackSecs: new Map() };
+    a.secs += e.s;
+    if (e.s >= 30) a.plays++;
+    const tk = trackKeyOf(e);
+    const ts = (a.trackSecs.get(tk) || 0) + e.s;
+    a.trackSecs.set(tk, ts);
+    if (e.img && ts >= a.top) {
+      a.top = ts;
+      a.img = e.img;
+    }
+    artists.set(ak, a);
+
+    const t = tracks.get(tk) || { title: cleanTitle(e.ti) || e.ti, artist: e.ar, secs: 0, plays: 0, img: '' };
+    t.secs += e.s;
+    if (e.s >= 30) t.plays++;
+    if (e.img) t.img = e.img;
+    tracks.set(tk, t);
+
+    if (e.al) {
+      const lk = `${e.al.toLowerCase()}|${ak}`;
+      const l = albums.get(lk) || { title: e.al, artist: e.ar, secs: 0, img: '' };
+      l.secs += e.s;
+      if (e.img) l.img = e.img;
+      albums.set(lk, l);
+    }
+
+    hours[new Date(e.t * 1000).getHours()] += e.s;
+    const dk = dayKey(e.t);
+    days.set(dk, (days.get(dk) || 0) + e.s);
+    if (e.s >= 30) {
+      const dtk = `${dk}|${tk}`;
+      dayTrack.set(dtk, (dayTrack.get(dtk) || 0) + 1);
+    }
+  }
+
+  let topDay = null;
+  for (const [k, secs] of days) {
+    if (!topDay || secs > topDay.secs) topDay = { k, secs };
+  }
+  if (topDay) {
+    const [yy, mm, dd] = topDay.k.split('-').map(Number);
+    topDay.label = new Date(yy, mm, dd).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' });
+  }
+
+  let streak = 0;
+  let run = 0;
+  const nowSec = Date.now() / 1000;
+  const lastDay = Math.min(r.end, nowSec + DAY);
+  for (let d = new Date(r.startDate); d.getTime() / 1000 < lastDay; d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1)) {
+    if (days.has(`${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`)) {
+      run++;
+      streak = Math.max(streak, run);
+    } else {
+      run = 0;
+    }
+  }
+
+  let replay = null;
+  for (const [k, count] of dayTrack) {
+    if (count >= 2 && (!replay || count > replay.count)) {
+      const tk = k.slice(k.indexOf('|') + 1);
+      const t = tracks.get(tk);
+      if (t) replay = { count, title: t.title, artist: t.artist };
+    }
+  }
+
+  const firstSeen = new Map();
+  for (const e of all) {
+    const ak = e.ar.toLowerCase();
+    if (!firstSeen.has(ak) || e.t < firstSeen.get(ak)) firstSeen.set(ak, e.t);
+  }
+  const discoveries = [...artists.entries()]
+    .filter(([ak]) => firstSeen.get(ak) >= r.start)
+    .sort((x, y) => y[1].secs - x[1].secs)
+    .map(([, a]) => a.name);
+
+  const spanDays = Math.max(1, Math.ceil((Math.min(r.end, nowSec) - r.start) / DAY));
+  const byPlays = (x, y) => y.plays - x.plays || y.secs - x.secs;
+
   return {
-    on: s.lbOn !== false,
-    hasToken: !!lbToken(),
-    status: lbStatus,
-    user: lbUser,
-    last: lbLast,
-    queued: (s.lbQueue || []).length,
+    period: p,
+    offset: off,
+    label: r.label,
+    canPrev: p !== 'all' && historyFirst < r.start,
+    canNext: off < 0,
+    empty: items.length === 0,
+    hasHistory: all.length > 0,
+    totals,
+    previous,
+    avgPerDay: totals.secs / spanDays,
+    topArtists: [...artists.values()].sort((x, y) => y.secs - x.secs).slice(0, 10)
+      .map(({ name, secs, plays, img }) => ({ name, secs, plays, img })),
+    topTracks: [...tracks.values()].sort(byPlays).slice(0, 10),
+    topAlbums: [...albums.values()].sort((x, y) => y.secs - x.secs).slice(0, 5),
+    timeline: timeline(p, items, r),
+    hours,
+    topDay: topDay ? { label: topDay.label, secs: topDay.secs } : null,
+    streak,
+    replay,
+    discoveries: { count: discoveries.length, names: discoveries.slice(0, 5) },
+    file: historyFile,
   };
 }
 
-function lbSetToken(value) {
-  const token = String(value || '').trim();
-  if (!token) return;
-  lbStoreToken(token);
-  lbCheck();
+function openWrapped() {
+  if (alive(wrappedWin)) {
+    wrappedWin.show();
+    wrappedWin.focus();
+    return;
+  }
+  wrappedWin = new BrowserWindow({
+    width: 1000,
+    height: 860,
+    minWidth: 720,
+    minHeight: 560,
+    backgroundColor: '#0f0f0f',
+    title: 'YMP Wrapped',
+    icon: makeIcon(64),
+    autoHideMenuBar: true,
+    webPreferences: { nodeIntegration: true, contextIsolation: false },
+  });
+  wrappedWin.removeMenu();
+  wrappedWin.loadFile(path.join(__dirname, 'wrapped.html'));
+  wrappedWin.on('closed', () => { wrappedWin = null; });
 }
 
-function lbClear() {
-  lbStoreToken(null);
-  lbStatus = 'none';
-  lbUser = null;
-  refreshUi();
+function csvCell(v) {
+  const s = String(v === undefined || v === null ? '' : v);
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
+
+ipcMain.handle('wrapped-get', (_e, { period, offset }) => buildWrapped(period, offset));
+
+ipcMain.handle('wrapped-export', async () => {
+  const rows = loadHistory().slice().sort((a, b) => a.t - b.t);
+  if (!rows.length) return { error: 'Nothing to export yet.' };
+  const { canceled, filePath } = await dialog.showSaveDialog(wrappedWin || win, {
+    title: 'Export listening history',
+    defaultPath: path.join(app.getPath('documents'), 'YMP listening history.csv'),
+    filters: [{ name: 'CSV', extensions: ['csv'] }],
+  });
+  if (canceled || !filePath) return { canceled: true };
+  const lines = ['started,seconds_listened,song_length,title,artist,album'];
+  for (const e of rows) {
+    lines.push([new Date(e.t * 1000).toISOString(), e.s, e.d || '', e.ti, e.ar, e.al || ''].map(csvCell).join(','));
+  }
+  fs.writeFileSync(filePath, '﻿' + lines.join('\r\n'));
+  return { ok: true, count: rows.length };
+});
+
+ipcMain.on('wrapped-folder', () => {
+  if (fs.existsSync(historyFile)) shell.showItemInFolder(historyFile);
+  else shell.openPath(app.getPath('userData'));
+});
+
+ipcMain.handle('wrapped-clear', async () => {
+  const count = loadHistory().length;
+  if (!count) return { ok: true };
+  const { response } = await dialog.showMessageBox(wrappedWin || win, {
+    type: 'warning',
+    title: 'Clear listening history',
+    message: `Delete all ${count} saved plays?`,
+    detail: 'This removes your whole listening history from this PC and cannot be undone. Export it first if you want a copy.',
+    buttons: ['Delete everything', 'Cancel'],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true,
+  });
+  if (response !== 0) return { canceled: true };
+  history = [];
+  historyFirst = Infinity;
+  if (playNow) playNow.off = true;
+  try {
+    fs.writeFileSync(historyFile, '');
+  } catch (err) {
+    return { error: err.message };
+  }
+  return { ok: true };
+});
 
 ipcMain.on('song-update', (_e, song) => {
   const s = loadState();
@@ -1561,13 +1749,14 @@ ipcMain.on('song-update', (_e, song) => {
   else updateTaskbar();
 
   updatePresence(lastSong);
-  lbTrack(lastSong);
+  trackPlay(lastSong);
 });
 
 app.on('second-instance', showWindow);
 
 app.on('before-quit', () => {
   quitting = true;
+  finishPlay();
 });
 
 app.on('will-quit', () => {
@@ -1582,13 +1771,9 @@ app.whenReady().then(() => {
   startRPC();
   setInterval(updateTaskbar, 1000);
   if (loadState().miniOpen === true) setMini(true);
-  lbCheck();
-  setInterval(lbCheckThreshold, 5000);
-  setInterval(() => {
-    if (!lbToken() || lbStatus === 'invalid') return;
-    if (lbStatus === 'offline') lbCheck();
-    else lbFlush();
-  }, 60000);
+  removeStateKeys(['lbToken', 'lbTokenEnc', 'lbQueue', 'lbOn']);
+  powerMonitor.on('suspend', pausePlayClock);
+  powerMonitor.on('resume', resumePlayClock);
 });
 
 app.on('window-all-closed', () => app.quit());
