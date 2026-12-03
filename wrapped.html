@@ -285,10 +285,13 @@
     }
   }
 
-  async function load(p, o) {
+  async function load(p, o, keepScroll) {
     const id = ++loading;
     const d = await ipcRenderer.invoke('wrapped-get', { period: p, offset: o });
-    if (id === loading) render(d);
+    if (id !== loading) return;
+    const y = window.scrollY;
+    render(d);
+    window.scrollTo(0, keepScroll ? y : 0);
   }
 
   document.querySelectorAll('#periods button').forEach((b) => {
@@ -309,7 +312,7 @@
   });
 
   ipcRenderer.on('wrapped-changed', () => {
-    if (offset === 0) load(period, 0);
+    if (offset === 0) load(period, 0, true);
   });
 
   load('week', 0);

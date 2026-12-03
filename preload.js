@@ -52,6 +52,7 @@ let vizMode = 'off';
 let vizColor = 'cover';
 let vizSens = 1;
 let barCount = 64;
+let vizFps = 60;
 let glowEnabled = false;
 let lrcEnabled = true;
 let lrcOffset = 0;
@@ -172,6 +173,7 @@ function applySettings(s) {
   vizColor = settings.vizColor || 'cover';
   vizSens = settings.vizSens || 1;
   barCount = settings.vizBars || 64;
+  vizFps = settings.vizFps === 30 ? 30 : 60;
   glowEnabled = settings.glow === true;
   eqParams = normalizeEq(settings.eqParams);
   lrcEnabled = settings.lrclib !== false;
@@ -375,6 +377,13 @@ async function loadLyrics(id, title, artist, album, duration) {
     console.error('Lyrics failed:', e);
   }
   if (id !== lyricsKey) return;
+
+  if (data && data.offline) {
+    data = null;
+    setTimeout(() => {
+      if (lyricsKey === id && !lyricsData) lyricsKey = '';
+    }, 15000);
+  }
 
   if (data && data.synced && data.synced.length) {
     const total = domDuration();
@@ -958,6 +967,7 @@ let rafId = null;
 let topbarActive = false;
 let lastTopSend = 0;
 let wavePrev = [];
+let lastDraw = 0;
 let glowPrev = [];
 
 function makeOverlayCanvas(z) {
@@ -985,14 +995,18 @@ function ensureCanvases() {
 }
 
 function placeCanvas(cv, ctx, x, y, w, h, opacity) {
-  cv.style.display = 'block';
-  Object.assign(cv.style, {
-    left: x + 'px',
-    top: y + 'px',
-    width: w + 'px',
-    height: h + 'px',
-    opacity: String(opacity),
-  });
+  if (cv.style.display !== 'block') cv.style.display = 'block';
+  const sig = x + '|' + y + '|' + w + '|' + h + '|' + opacity;
+  if (cv._sig !== sig) {
+    cv._sig = sig;
+    Object.assign(cv.style, {
+      left: x + 'px',
+      top: y + 'px',
+      width: w + 'px',
+      height: h + 'px',
+      opacity: String(opacity),
+    });
+  }
   const dpr = window.devicePixelRatio || 1;
   const pw = Math.round(w * dpr);
   const ph = Math.round(h * dpr);
@@ -1342,6 +1356,9 @@ function clearTopbar() {
 function draw() {
   rafId = requestAnimationFrame(draw);
   if (!analyser || !canvas || !glowCanvas) return;
+  const frameNow = performance.now();
+  if (vizFps < 60 && frameNow - lastDraw < 1000 / vizFps - 4) return;
+  lastDraw = frameNow;
 
   analyser.getByteFrequencyData(freqData);
   stepColors();

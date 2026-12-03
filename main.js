@@ -54,6 +54,9 @@ let sleepMode = 'off';
 let lastNotifyKey = null;
 let lastSong = null;
 let uiTimer = null;
+let stateTimer = null;
+let presenceSig = '';
+let presenceStart = 0;
 
 function loadState() {
   if (!stateCache) {
@@ -66,13 +69,30 @@ function loadState() {
   return { ...stateCache };
 }
 
-function saveState(partial) {
-  stateCache = { ...loadState(), ...partial };
+function writeFileSafe(file, text) {
+  const tmp = file + '.tmp';
   try {
-    fs.writeFileSync(stateFile, JSON.stringify(stateCache));
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, file);
+  } catch {
+    fs.writeFileSync(file, text);
+  }
+}
+
+function writeState() {
+  clearTimeout(stateTimer);
+  stateTimer = null;
+  if (!stateCache) return;
+  try {
+    writeFileSafe(stateFile, JSON.stringify(stateCache));
   } catch (e) {
     console.error('Could not save state:', e.message);
   }
+}
+
+function saveState(partial) {
+  stateCache = { ...loadState(), ...partial };
+  if (!stateTimer) stateTimer = setTimeout(writeState, 300);
 }
 
 function removeStateKeys(keys) {
@@ -80,11 +100,7 @@ function removeStateKeys(keys) {
   if (!keys.some((k) => k in s)) return;
   for (const k of keys) delete s[k];
   stateCache = s;
-  try {
-    fs.writeFileSync(stateFile, JSON.stringify(s));
-  } catch (e) {
-    console.error('Could not save state:', e.message);
-  }
+  writeState();
 }
 
 app.userAgentFallback = FIREFOX_UA;
@@ -580,6 +596,7 @@ const VIZ_COLORS = [
 
 const VIZ_SENS = [[0.7, 'Low'], [1, 'Normal'], [1.4, 'High'], [1.9, 'Max']];
 const VIZ_BARS = [[32, '32 (chunky)'], [64, '64 (normal)'], [96, '96'], [128, '128 (dense)']];
+const VIZ_FPS = [[60, 'Smooth (60 fps)'], [30, 'Power saver (30 fps)']];
 
 const LRC_OFFSETS = [
   [2, 'Earlier by 2s'],
@@ -672,6 +689,7 @@ function settingsModel() {
       vizColor: VIZ_COLORS,
       vizSens: VIZ_SENS,
       vizBars: VIZ_BARS,
+      vizFps: VIZ_FPS,
       lrcOffset: LRC_OFFSETS,
       songOffset: SONG_OFFSETS,
       lrcSize: LRC_SIZES,
@@ -868,6 +886,10 @@ function createWindow() {
     app.quit();
   });
   win.on('show', () => setTimeout(updateThumbar, 300));
+  win.on('session-end', () => {
+    finishPlay();
+    writeState();
+  });
   win.webContents.on('did-finish-load', () => setTimeout(updateThumbar, 300));
 
   win.on('close', (event) => {
@@ -899,13 +921,19 @@ function createWindow() {
   });
 
   wc.setWindowOpenHandler(({ url }) => {
-    console.log('Popup requested:', url);
-    const host = new URL(url).hostname;
+    let u;
+    try {
+      u = new URL(url);
+    } catch {
+      return { action: 'deny' };
+    }
+    const host = u.hostname;
+    const inDomain = (d) => host === d || host.endsWith('.' + d);
     if (host === 'accounts.google.com') {
       openLoginWindow();
-    } else if (host.endsWith('google.com') || host.endsWith('youtube.com')) {
+    } else if (u.protocol === 'https:' && (inDomain('google.com') || inDomain('youtube.com'))) {
       wc.loadURL(url);
-    } else {
+    } else if (u.protocol === 'https:' || u.protocol === 'http:') {
       shell.openExternal(url);
     }
     return { action: 'deny' };
@@ -948,6 +976,7 @@ async function startRPC() {
     if (rpc !== client) return;
     rpcReady = true;
     rpcWarned = false;
+    presenceSig = '';
     console.log('Discord RPC ready');
     if (lastSong) updatePresence(lastSong);
   });
@@ -978,12 +1007,32 @@ function setPresence(activity) {
       console.log('[discord] updated:', activity.details, '|', activity.state, activity.buttons ? '(with button)' : '');
     })
     .catch((e) => {
+      presenceSig = '';
       console.error('[discord] failed:', e && e.message ? e.message : e);
     });
 }
 
 function textOr(value, fallback) {
-  return value && value.length >= 2 ? value.slice(0, 128) : fallback;
+  if (!value) return fallback;
+  return (value.length < 2 ? value + '\u2800' : value).slice(0, 128);
+}
+
+function sendPresence(activity) {
+  const start = activity && activity.timestamps ? activity.timestamps.start : 0;
+  const sig = JSON.stringify({ ...activity, timestamps: undefined });
+  if (sig === presenceSig && Math.abs(start - presenceStart) < 3000) return;
+  presenceSig = sig;
+  presenceStart = start;
+  if (activity) {
+    setPresence(activity);
+  } else {
+    rpc.clearActivity()
+      .then(() => console.log('[discord] cleared (paused)'))
+      .catch((e) => {
+        presenceSig = '';
+        console.error('[discord] failed:', e.message);
+      });
+  }
 }
 
 function updatePresence(song) {
@@ -994,7 +1043,7 @@ function updatePresence(song) {
 
   if (song.paused) {
     if (s.discordPaused === false) {
-      rpc.clearActivity().catch((e) => console.error('[discord] failed:', e.message));
+      sendPresence(null);
       return;
     }
     const paused = {
@@ -1003,7 +1052,7 @@ function updatePresence(song) {
       instance: false,
     };
     if (song.image) paused.assets = { large_image: song.image, large_text: title };
-    setPresence(paused);
+    sendPresence(paused);
     return;
   }
 
@@ -1017,7 +1066,7 @@ function updatePresence(song) {
   if (s.discordButton !== false && song.url) {
     activity.buttons = [{ label: 'Listen on YouTube Music', url: song.url }];
   }
-  setPresence(activity);
+  sendPresence(activity);
 }
 
 async function notifySong(song) {
@@ -1029,12 +1078,17 @@ async function notifySong(song) {
   n.show();
 }
 
-async function lrclibGet(url) {
+async function lrclibGet(url, ctx) {
   try {
-    const res = await net.fetch(url, { headers: { 'User-Agent': 'ytm-player/1.0' } });
+    const res = await net.fetch(url, { headers: { 'User-Agent': `YMP/${app.getVersion()}` } });
+    if (res.status === 429 || res.status >= 500) {
+      if (ctx) ctx.failed = true;
+      return null;
+    }
     if (!res.ok) return null;
     return await res.json();
   } catch {
+    if (ctx) ctx.failed = true;
     return null;
   }
 }
@@ -1069,7 +1123,7 @@ function toLyricsData(hit) {
   return null;
 }
 
-async function findLyrics({ title, artist, album, duration }) {
+async function findLyrics({ title, artist, album, duration }, ctx) {
   const q = encodeURIComponent;
   const clean = cleanTitle(title);
   const dur = duration || 0;
@@ -1078,14 +1132,15 @@ async function findLyrics({ title, artist, album, duration }) {
     `track_name=${q(clean)}&artist_name=${q(artist)}` +
     (album ? `&album_name=${q(album)}` : '') +
     (dur ? `&duration=${dur}` : '');
-  let hit = await lrclibGet(`https://lrclib.net/api/get?${params}`);
+  let hit = await lrclibGet(`https://lrclib.net/api/get?${params}`, ctx);
 
   if (!hit) {
     let list = await lrclibGet(
-      `https://lrclib.net/api/search?track_name=${q(clean)}&artist_name=${q(artist)}`
+      `https://lrclib.net/api/search?track_name=${q(clean)}&artist_name=${q(artist)}`,
+      ctx
     );
     if (!Array.isArray(list) || !list.length) {
-      list = await lrclibGet(`https://lrclib.net/api/search?q=${q(clean + ' ' + artist)}`);
+      list = await lrclibGet(`https://lrclib.net/api/search?q=${q(clean + ' ' + artist)}`, ctx);
     }
     if (Array.isArray(list) && list.length) {
       const ok = list.filter(
@@ -1127,8 +1182,12 @@ function saveLyricsCacheSoon() {
   clearTimeout(lyricsCacheTimer);
   lyricsCacheTimer = setTimeout(() => {
     const list = [...getLyricsCache().entries()].filter(([, v]) => v.data);
-    fs.writeFile(lyricsCacheFile, JSON.stringify(list), (e) => {
-      if (e) console.error('Could not save lyrics cache:', e.message);
+    const tmp = lyricsCacheFile + '.tmp';
+    fs.writeFile(tmp, JSON.stringify(list), (e) => {
+      if (e) return console.error('Could not save lyrics cache:', e.message);
+      fs.rename(tmp, lyricsCacheFile, (e2) => {
+        if (e2) console.error('Could not save lyrics cache:', e2.message);
+      });
     });
   }, 2000);
 }
@@ -1157,8 +1216,8 @@ function cacheDelete(key) {
   if (getLyricsCache().delete(key)) saveLyricsCacheSoon();
 }
 
-async function lyricsById(id) {
-  const hit = await lrclibGet(`https://lrclib.net/api/get/${encodeURIComponent(id)}`);
+async function lyricsById(id, ctx) {
+  const hit = await lrclibGet(`https://lrclib.net/api/get/${encodeURIComponent(id)}`, ctx);
   return toLyricsData(hit);
 }
 
@@ -1170,10 +1229,15 @@ function getLyrics(args, fresh) {
     if (lyricsInflight.has(key)) return lyricsInflight.get(key);
   }
   const job = (async () => {
+    const ctx = { failed: false };
     const pick = (loadState().lrcPicks || {})[key];
-    let data = pick ? await lyricsById(pick) : null;
-    if (!data) data = await findLyrics(args);
-    cacheSet(key, args.duration, data);
+    let data = pick ? await lyricsById(pick, ctx) : null;
+    if (!data) data = await findLyrics(args, ctx);
+    if (data || !ctx.failed) cacheSet(key, args.duration, data);
+    else {
+      console.error('[lyrics] LRCLIB could not be reached, retrying soon');
+      return { offline: true };
+    }
     return data;
   })();
   lyricsInflight.set(key, job);
@@ -1757,10 +1821,12 @@ app.on('second-instance', showWindow);
 app.on('before-quit', () => {
   quitting = true;
   finishPlay();
+  writeState();
 });
 
 app.on('will-quit', () => {
   globalShortcut.unregisterAll();
+  writeState();
 });
 
 app.whenReady().then(() => {

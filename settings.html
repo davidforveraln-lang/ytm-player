@@ -46,6 +46,7 @@
       { type: 'select', label: 'Colors', key: 'vizColor', opts: (m) => m.options.vizColor, value: (m) => s(m, 'vizColor', 'cover') },
       { type: 'select', label: 'Sensitivity', key: 'vizSens', opts: (m) => m.options.vizSens, value: (m) => s(m, 'vizSens', 1) },
       { type: 'select', label: 'Bar count', key: 'vizBars', opts: (m) => m.options.vizBars, value: (m) => s(m, 'vizBars', 64) },
+      { type: 'select', label: 'Animation', hint: 'Power saver halves GPU work for the visualizer and glow', key: 'vizFps', opts: (m) => m.options.vizFps, value: (m) => s(m, 'vizFps', 60) },
       { type: 'toggle', label: 'Background glow', hint: 'Colored light around the cover', key: 'glow', value: (m) => m.state.glow === true },
     ]],
     ['Lyrics', [

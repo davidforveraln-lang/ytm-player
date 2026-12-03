@@ -86,7 +86,7 @@
       tick = { ...data, at: performance.now() };
       setPaused(data.paused);
       const line = el('line');
-      line.textContent = data.line || '';
+      if (line.textContent !== (data.line || '')) line.textContent = data.line || '';
       const c = (data.colors && data.colors[0]) || [255, 255, 255];
       const c2 = (data.colors && data.colors[1]) || c;
       line.style.color = `rgb(${c[0]}, ${c[1]}, ${c[2]})`;
@@ -94,14 +94,17 @@
       el('glow').style.background = `radial-gradient(circle at 15% 50%, rgb(${c[0]}, ${c[1]}, ${c[2]}), transparent 70%)`;
     });
 
+    let shownWidth = '';
+    let shownTime = '';
     function frame() {
       const now = tick.elapsed + (tick.paused ? 0 : (performance.now() - tick.at) / 1000);
       const dur = tick.duration || 0;
-      el('fill').style.width = dur ? Math.min(100, (now / dur) * 100) + '%' : '0%';
-      el('time').textContent = dur ? `${clock(Math.min(now, dur))} / ${clock(dur)}` : '';
-      requestAnimationFrame(frame);
+      const width = dur ? Math.min(100, (now / dur) * 100).toFixed(2) + '%' : '0%';
+      const time = dur ? `${clock(Math.min(now, dur))} / ${clock(dur)}` : '';
+      if (width !== shownWidth) el('fill').style.width = shownWidth = width;
+      if (time !== shownTime) el('time').textContent = shownTime = time;
     }
-    requestAnimationFrame(frame);
+    setInterval(frame, 250);
 
     el('prev').addEventListener('click', () => ipcRenderer.send('mini-cmd', 'prev'));
     el('next').addEventListener('click', () => ipcRenderer.send('mini-cmd', 'next'));
