@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Equalizer</title>
+<style>
+  :root { --bg: #0f0f0f; --card: #181818; --line: rgba(255, 255, 255, 0.08); --dim: rgba(255, 255, 255, 0.6); --accent: #ff0033; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: #fff; font-family: Roboto, Arial, sans-serif; user-select: none; }
+  body { padding: 18px 22px 30px; }
+  header { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
+  h1 { flex: 1; margin: 0; font-size: 20px; }
+  .seg { display: flex; background: #242424; border-radius: 999px; padding: 3px; }
+  .seg button { border: 0; background: transparent; color: var(--dim); padding: 7px 18px; border-radius: 999px; cursor: pointer; font-size: 13px; }
+  .seg button.active { background: #fff; color: #000; font-weight: 600; }
+  .ghost { border: 1px solid var(--line); background: transparent; color: #fff; padding: 7px 14px; border-radius: 999px; cursor: pointer; font-size: 13px; }
+  .ghost:hover { background: #242424; }
+  .switch { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--dim); cursor: pointer; }
+  .switch .track { width: 40px; height: 22px; border-radius: 11px; background: rgba(255, 255, 255, 0.25); position: relative; transition: background 0.15s; }
+  .switch .knob { position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: left 0.15s; }
+  .switch.on .track { background: var(--accent); }
+  .switch.on .knob { left: 20px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+  .chip { border: 1px solid var(--line); background: #1c1c1c; color: #fff; padding: 7px 14px; border-radius: 999px; cursor: pointer; font-size: 13px; }
+  .chip:hover { background: #262626; }
+  .chip.active { background: var(--accent); border-color: var(--accent); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; margin-bottom: 14px; }
+  .card h2 { margin: 0 0 12px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--dim); font-weight: 600; }
+  .slider { margin-bottom: 14px; }
+  .slider:last-child { margin-bottom: 0; }
+  .slider .top { display: flex; justify-content: space-between; font-size: 14px; margin-bottom: 6px; }
+  .slider .val { color: var(--dim); font-variant-numeric: tabular-nums; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  #curve { width: 100%; height: 280px; display: block; cursor: crosshair; touch-action: none; }
+  .hint { font-size: 12px; color: var(--dim); margin-top: 8px; }
+  .hidden { display: none; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .grid .card { margin-bottom: 0; }
+  .disabled { opacity: 0.4; pointer-events: none; }
+</style>
+</head>
+<body>
+  <header>
+    <h1>Equalizer</h1>
+    <div class="seg">
+      <button id="modeEasy">Easy</button>
+      <button id="modeHard">Advanced</button>
+    </div>
+    <div class="switch on" id="onSwitch"><div class="track"><div class="knob"></div></div><span>On</span></div>
+    <button class="ghost" id="reset">Reset</button>
+  </header>
+
+  <div id="main">
+    <div class="chips" id="chips"></div>
+
+    <section id="easy" class="card">
+      <h2>Quick settings</h2>
+      <div id="easySliders"></div>
+    </section>
+
+    <section id="hard" class="hidden">
+      <div class="card">
+        <h2>10-band equalizer</h2>
+        <canvas id="curve"></canvas>
+        <div class="hint">Drag the dots, or click anywhere on the graph, to shape the sound. Double-click to reset a band.</div>
+      </div>
+      <div class="grid" id="hardGroups"></div>
+    </section>
+  </div>
+
+<script>
+  const { ipcRenderer } = require('electron');
+
+  const BANDS = ['31', '62', '125', '250', '500', '1k', '2k', '4k', '8k', '16k'];
+  const DB = 18;
+  const PAD = { l: 44, r: 18, t: 14, b: 28 };
+
+  const EASY = [
+    { key: 'bass', label: 'Bass', min: 0, max: 20, step: 0.5, unit: ' dB' },
+    { key: 'mid', label: 'Vocals', min: -12, max: 12, step: 0.5, unit: ' dB' },
+    { key: 'treble', label: 'Treble', min: 0, max: 20, step: 0.5, unit: ' dB' },
+    { key: 'preamp', label: 'Volume boost', min: -6, max: 12, step: 0.5, unit: ' dB' },
+    { key: 'reverb', label: 'Reverb', min: 0, max: 100, step: 1, unit: '%' },
+    { key: 'echo', label: 'Echo', min: 0, max: 100, step: 1, unit: '%' },
+  ];
+
+  const HARD = [
+    ['Tone', [
+      { key: 'preamp', label: 'Preamp', min: -12, max: 12, step: 0.5, unit: ' dB' },
+      { key: 'bass', label: 'Bass boost', min: 0, max: 20, step: 0.5, unit: ' dB' },
+      { key: 'bassFreq', label: 'Bass frequency', min: 40, max: 250, step: 5, unit: ' Hz' },
+      { key: 'mid', label: 'Mids / vocals', min: -12, max: 12, step: 0.5, unit: ' dB' },
+      { key: 'treble', label: 'Treble boost', min: 0, max: 20, step: 0.5, unit: ' dB' },
+    ]],
+    ['Loudness', [
+      { key: 'comp', label: 'Compressor (evens out volume)', min: 0, max: 100, step: 1, unit: '%' },
+    ]],
+    ['Reverb', [
+      { key: 'reverb', label: 'Reverb mix', min: 0, max: 100, step: 1, unit: '%' },
+      { key: 'room', label: 'Room size', min: 0.5, max: 5, step: 0.1, unit: ' s' },
+    ]],
+    ['Echo', [
+      { key: 'echo', label: 'Echo mix', min: 0, max: 100, step: 1, unit: '%' },
+      { key: 'echoTime', label: 'Echo time', min: 50, max: 1000, step: 10, unit: ' ms' },
+      { key: 'echoFeedback', label: 'Echo repeats', min: 0, max: 85, step: 1, unit: '%' },
+    ]],
+  ];
+
+  let params = null;
+  let ui = { mode: 'easy', preset: 'flat' };
+  let presets = [];
+  let presetData = {};
+  const controls = {};
+
+  const canvas = document.getElementById('curve');
+  const ctx = canvas.getContext('2d');
+  const modeEasy = document.getElementById('modeEasy');
+  const modeHard = document.getElementById('modeHard');
+  const onSwitch = document.getElementById('onSwitch');
+  const mainBox = document.getElementById('main');
+
+  let emitTimer = null;
+  function emit() {
+    if (emitTimer) return;
+    emitTimer = setTimeout(() => {
+      emitTimer = null;
+      ipcRenderer.send('eq-change', { params, ui });
+    }, 40);
+  }
+
+  function fmt(def, value) {
+    const n = Number(value);
+    const text = Number.isInteger(n) ? String(n) : n.toFixed(1);
+    return (def.min < 0 && n > 0 ? '+' : '') + text + def.unit;
+  }
+
+  function setParam(key, value) {
+    params[key] = value;
+    ui.preset = 'custom';
+    emit();
+    refreshUI();
+  }
+
+  function makeSlider(def) {
+    const wrap = document.createElement('div');
+    wrap.className = 'slider';
+
+    const top = document.createElement('div');
+    top.className = 'top';
+    const name = document.createElement('span');
+    name.textContent = def.label;
+    const out = document.createElement('span');
+    out.className = 'val';
+    top.append(name, out);
+
+    const input = document.createElement('input');
+    input.type = 'range';
+    input.min = def.min;
+    input.max = def.max;
+    input.step = def.step;
+    input.addEventListener('input', () => setParam(def.key, Number(input.value)));
+    input.addEventListener('dblclick', () => setParam(def.key, presetData.flat[def.key]));
+
+    if (!controls[def.key]) controls[def.key] = [];
+    controls[def.key].push({ input, out, def });
+
+    wrap.append(top, input);
+    return wrap;
+  }
+
+  function buildUI() {
+    const chips = document.getElementById('chips');
+    for (const [id, label] of presets) {
+      const button = document.createElement('button');
+      button.className = 'chip';
+      button.dataset.id = id;
+      button.textContent = label;
+      button.addEventListener('click', () => {
+        params = { ...JSON.parse(JSON.stringify(presetData[id])), on: params.on };
+        ui.preset = id;
+        emit();
+        refreshUI();
+      });
+      chips.appendChild(button);
+    }
+
+    const easyBox = document.getElementById('easySliders');
+    EASY.forEach((def) => easyBox.appendChild(makeSlider(def)));
+
+    const groups = document.getElementById('hardGroups');
+    for (const [title, defs] of HARD) {
+      const card = document.createElement('div');
+      card.className = 'card';
+      const heading = document.createElement('h2');
+      heading.textContent = title;
+      card.appendChild(heading);
+      defs.forEach((def) => card.appendChild(makeSlider(def)));
+      groups.appendChild(card);
+    }
+  }
+
+  function trace(points) {
+    ctx.beginPath();
+    ctx.moveTo(points[0][0], points[0][1]);
+    for (let i = 1; i < points.length - 1; i++) {
+      const xc = (points[i][0] + points[i + 1][0]) / 2;
+      const yc = (points[i][1] + points[i + 1][1]) / 2;
+      ctx.quadraticCurveTo(points[i][0], points[i][1], xc, yc);
+    }
+    ctx.lineTo(points[points.length - 1][0], points[points.length - 1][1]);
+  }
+
+  function drawCurve() {
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    if (!w || !params) return;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const plotW = w - PAD.l - PAD.r;
+    const plotH = h - PAD.t - PAD.b;
+    const yOf = (db) => PAD.t + plotH * (1 - (db + DB) / (2 * DB));
+    const xOf = (i) => PAD.l + (plotW * (i + 0.5)) / 10;
+
+    ctx.font = '11px Roboto, Arial, sans-serif';
+    ctx.textBaseline = 'middle';
+
+    for (const db of [-18, -12, -6, 0, 6, 12, 18]) {
+      const y = yOf(db);
+      ctx.strokeStyle = db === 0 ? 'rgba(255,255,255,0.3)' : 'rgba(255,255,255,0.08)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(PAD.l, y);
+      ctx.lineTo(w - PAD.r, y);
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,255,0.5)';
+      ctx.textAlign = 'right';
+      ctx.fillText((db > 0 ? '+' : '') + db, PAD.l - 8, y);
+    }
+
+    ctx.textAlign = 'center';
+    BANDS.forEach((label, i) => {
+      ctx.fillStyle = 'rgba(255,255,255,0.5)';
+      ctx.fillText(label, xOf(i), h - PAD.b + 16);
+    });
+
+    const points = params.bands.map((gain, i) => [xOf(i), yOf(gain)]);
+    const zero = yOf(0);
+    ctx.globalAlpha = params.on ? 1 : 0.35;
+
+    trace(points);
+    ctx.lineTo(points[points.length - 1][0], zero);
+    ctx.lineTo(points[0][0], zero);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(255, 0, 51, 0.14)';
+    ctx.fill();
+
+    trace(points);
+    ctx.strokeStyle = '#ff0033';
+    ctx.lineWidth = 3;
+    ctx.lineJoin = 'round';
+    ctx.shadowColor = 'rgba(255, 0, 51, 0.7)';
+    ctx.shadowBlur = 12;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    for (const [x, y] of points) {
+      ctx.beginPath();
+      ctx.arc(x, y, 7, 0, Math.PI * 2);
+      ctx.fillStyle = '#fff';
+      ctx.fill();
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = '#ff0033';
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function refreshUI() {
+    for (const key of Object.keys(controls)) {
+      for (const c of controls[key]) {
+        c.input.value = params[key];
+        c.out.textContent = fmt(c.def, params[key]);
+      }
+    }
+    document.querySelectorAll('.chip').forEach((chip) => {
+      chip.classList.toggle('active', chip.dataset.id === ui.preset);
+    });
+    const hard = ui.mode === 'hard';
+    modeEasy.classList.toggle('active', !hard);
+    modeHard.classList.toggle('active', hard);
+    document.getElementById('easy').classList.toggle('hidden', hard);
+    document.getElementById('hard').classList.toggle('hidden', !hard);
+    onSwitch.classList.toggle('on', params.on);
+    mainBox.classList.toggle('disabled', !params.on);
+    drawCurve();
+  }
+
+  let dragging = false;
+
+  function setFromPointer(e, reset) {
+    const rect = canvas.getBoundingClientRect();
+    const plotW = canvas.clientWidth - PAD.l - PAD.r;
+    const plotH = canvas.clientHeight - PAD.t - PAD.b;
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const i = Math.max(0, Math.min(9, Math.round(((x - PAD.l) / plotW) * 10 - 0.5)));
+    let db = (1 - (y - PAD.t) / plotH) * (2 * DB) - DB;
+    db = Math.max(-DB, Math.min(DB, Math.round(db * 2) / 2));
+    if (Math.abs(db) < 0.4) db = 0;
+    params.bands[i] = reset ? 0 : db;
+    ui.preset = 'custom';
+    emit();
+    refreshUI();
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    dragging = true;
+    canvas.setPointerCapture(e.pointerId);
+    setFromPointer(e, false);
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (dragging) setFromPointer(e, false);
+  });
+  canvas.addEventListener('pointerup', () => { dragging = false; });
+  canvas.addEventListener('dblclick', (e) => setFromPointer(e, true));
+
+  modeEasy.addEventListener('click', () => { ui.mode = 'easy'; emit(); refreshUI(); });
+  modeHard.addEventListener('click', () => { ui.mode = 'hard'; emit(); refreshUI(); });
+
+  onSwitch.addEventListener('click', () => {
+    params.on = !params.on;
+    emit();
+    refreshUI();
+  });
+
+  document.getElementById('reset').addEventListener('click', () => {
+    params = { ...JSON.parse(JSON.stringify(presetData.flat)), on: params.on };
+    ui.preset = 'flat';
+    emit();
+    refreshUI();
+  });
+
+  window.addEventListener('resize', drawCurve);
+
+  ipcRenderer.on('eq-set', (_e, data) => {
+    params = data.params;
+    ui = data.ui;
+    refreshUI();
+  });
+
+  ipcRenderer.invoke('eq-init').then((data) => {
+    params = data.params;
+    ui = data.ui;
+    presets = data.presets;
+    presetData = data.presetData;
+    buildUI();
+    refreshUI();
+  });
+</script>
+</body>
+</html>

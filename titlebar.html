@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; user-select: none; font-family: Roboto, Arial, sans-serif; }
+  body { position: relative; }
+  #bar { height: 36px; display: flex; align-items: center; -webkit-app-region: drag; }
+  #plugins { -webkit-app-region: no-drag; margin-left: 8px; height: 26px; padding: 0 12px; background: #000; color: #fff; border: none; border-radius: 6px; font-size: 13px; cursor: pointer; }
+  #plugins:hover { background: #1f1f1f; }
+  #viz { position: absolute; left: 110px; top: 6px; width: calc(100% - 270px); height: 24px; pointer-events: none; }
+</style>
+</head>
+<body>
+  <div id="bar"><button id="plugins">Plugins</button></div>
+  <canvas id="viz"></canvas>
+  <script>
+    const { ipcRenderer } = require('electron');
+
+    document.getElementById('plugins').addEventListener('click', () => {
+      const r = document.getElementById('plugins').getBoundingClientRect();
+      ipcRenderer.send('open-plugins', Math.round(r.left), Math.round(r.bottom));
+    });
+
+    const canvas = document.getElementById('viz');
+    const g = canvas.getContext('2d');
+
+    ipcRenderer.on('viz-data', (_e, data) => {
+      const w = canvas.clientWidth;
+      const h = canvas.clientHeight;
+      const dpr = window.devicePixelRatio || 1;
+      const pw = Math.round(w * dpr);
+      const ph = Math.round(h * dpr);
+      if (canvas.width !== pw) canvas.width = pw;
+      if (canvas.height !== ph) canvas.height = ph;
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      g.clearRect(0, 0, w, h);
+      if (!data || w < 20) return;
+
+      const grad = g.createLinearGradient(0, 0, w, 0);
+      data.colors.forEach((c, k) => {
+        grad.addColorStop(k / (data.colors.length - 1), `rgb(${c[0]}, ${c[1]}, ${c[2]})`);
+      });
+      g.fillStyle = grad;
+
+      const n = data.bars.length;
+      const gap = 3;
+      const bw = Math.max(2, (w - gap * (n - 1)) / n);
+      g.beginPath();
+      for (let i = 0; i < n; i++) {
+        const v = data.bars[i] / 255;
+        const bh = Math.max(2, Math.pow(v, 1.4) * h);
+        g.roundRect(i * (bw + gap), (h - bh) / 2, bw, bh, bw / 2);
+      }
+      g.fill();
+    });
+  </script>
+</body>
+</html>
