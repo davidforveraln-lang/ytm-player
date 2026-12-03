@@ -1496,6 +1496,6 @@ setInterval(() => {
     lastKey = key;
     lastElapsed = elapsed;
     lastSent = Date.now();
-    ipcRenderer.send('song-update', { title, artist, elapsed, image, paused, url, duration });
+    ipcRenderer.send('song-update', { title, artist, album, elapsed, image, paused, url, duration });
   }
 }, 500);

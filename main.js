@@ -1,7 +1,7 @@
 const {
   app, BrowserWindow, WebContentsView, ipcMain, Menu, Notification, Tray,
   globalShortcut, nativeImage, nativeTheme, net, screen, session, shell,
-  dialog, clipboard,
+  dialog, clipboard, safeStorage,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -207,8 +207,16 @@ function sendCommand(cmd) {
   sendToView('command', cmd);
 }
 
+function publicState() {
+  const s = loadState();
+  delete s.lbToken;
+  delete s.lbTokenEnc;
+  delete s.lbQueue;
+  return s;
+}
+
 function pushSettings() {
-  sendToView('settings', loadState());
+  sendToView('settings', publicState());
 }
 
 function setting(partial) {
@@ -649,7 +657,7 @@ function settingsModel() {
   const s = loadState();
   const key = songKey(lastSong);
   return {
-    state: s,
+    state: publicState(),
     vizMode: currentVizMode(s),
     eqOn: normalizeEq(s.eqParams).on,
     eqPreset: (s.eqUi && s.eqUi.preset) || 'flat',
@@ -669,6 +677,7 @@ function settingsModel() {
     song: key ? { title: lastSong.title, artist: lastSong.artist } : null,
     songOffset: songOffsetFor(s, key),
     mini: alive(miniWin),
+    lb: lbModel(),
   };
 }
 
@@ -710,6 +719,10 @@ ipcMain.on('settings-action', (_e, { action, value }) => {
   else if (action === 'search-lyrics') openLyricsSearch();
   else if (action === 'diagnose') sendCommand('diagnose');
   else if (action === 'mini') setMini(!!value);
+  else if (action === 'lb-token') lbSetToken(value);
+  else if (action === 'lb-clear') lbClear();
+  else if (action === 'lb-site') shell.openExternal(LB_TOKEN_SITE);
+  else if (action === 'lb-profile' && lbUser) shell.openExternal(`https://listenbrainz.org/user/${encodeURIComponent(lbUser)}/`);
 });
 
 function miniPosition() {
@@ -1266,7 +1279,7 @@ ipcMain.handle('lrc-auto', (_e, { key }) => {
   return { ok: true };
 });
 
-ipcMain.handle('get-resume', () => loadState());
+ipcMain.handle('get-resume', () => publicState());
 ipcMain.handle('fetch-image', (_e, url) => fetchImageBuffer(url));
 ipcMain.on('save-state', (_e, state) => saveState(state));
 
@@ -1302,6 +1315,231 @@ ipcMain.on('diagnose-result', async (_e, report) => {
   if (response === 0) clipboard.writeText(`YMP layout check\n${text}`);
 });
 
+const LB_API = 'https://api.listenbrainz.org/1';
+const LB_QUEUE_MAX = 500;
+const LB_TOKEN_SITE = 'https://listenbrainz.org/settings/';
+let lbUser = null;
+let lbStatus = 'none';
+let lbLast = '';
+let lbPlay = null;
+let lbFlushing = false;
+
+function lbToken() {
+  const s = loadState();
+  if (s.lbTokenEnc && safeStorage.isEncryptionAvailable()) {
+    try {
+      return safeStorage.decryptString(Buffer.from(s.lbTokenEnc, 'base64'));
+    } catch {
+      return '';
+    }
+  }
+  return s.lbToken || '';
+}
+
+function lbStoreToken(token) {
+  if (!token) {
+    saveState({ lbToken: null, lbTokenEnc: null });
+  } else if (safeStorage.isEncryptionAvailable()) {
+    saveState({ lbTokenEnc: safeStorage.encryptString(token).toString('base64'), lbToken: null });
+  } else {
+    saveState({ lbToken: token, lbTokenEnc: null });
+  }
+}
+
+async function lbRequest(pathname, body) {
+  const token = lbToken();
+  if (!token) return { status: 0 };
+  try {
+    const res = await net.fetch(LB_API + pathname, {
+      method: body ? 'POST' : 'GET',
+      headers: {
+        Authorization: `Token ${token}`,
+        'Content-Type': 'application/json',
+        'User-Agent': `YMP/${app.getVersion()}`,
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    let json = null;
+    try {
+      json = await res.json();
+    } catch {}
+    return { status: res.status, json };
+  } catch (e) {
+    return { status: -1, error: e.message };
+  }
+}
+
+async function lbCheck() {
+  if (!lbToken()) {
+    lbStatus = 'none';
+    lbUser = null;
+    refreshUi();
+    return;
+  }
+  lbStatus = 'checking';
+  refreshUi();
+  const r = await lbRequest('/validate-token');
+  if (r.status === 200 && r.json && r.json.valid) {
+    lbStatus = 'ok';
+    lbUser = r.json.user_name || null;
+    console.log('[listenbrainz] connected as', lbUser);
+    lbFlush();
+  } else if (r.status === 200 || r.status === 400 || r.status === 401) {
+    lbStatus = 'invalid';
+    lbUser = null;
+    console.error('[listenbrainz] token rejected');
+  } else {
+    lbStatus = 'offline';
+    console.error('[listenbrainz] could not reach ListenBrainz (' + (r.error || r.status) + '), will retry');
+  }
+  refreshUi();
+}
+
+function lbEnabled() {
+  return loadState().lbOn !== false && lbStatus !== 'invalid' && !!lbToken();
+}
+
+function lbMeta(p) {
+  const info = {
+    media_player: 'YMP',
+    submission_client: 'YMP',
+    submission_client_version: app.getVersion(),
+    music_service: 'music.youtube.com',
+    music_service_name: 'YouTube Music',
+  };
+  if (p.url) info.origin_url = p.url;
+  if (p.duration) info.duration_ms = Math.round(p.duration * 1000);
+  const meta = { artist_name: p.artist, track_name: cleanTitle(p.title) || p.title, additional_info: info };
+  if (p.album) meta.release_name = p.album;
+  return meta;
+}
+
+async function lbFlush() {
+  if (lbFlushing || !lbToken() || lbStatus === 'invalid') return;
+  const queue = loadState().lbQueue || [];
+  if (!queue.length) return;
+  lbFlushing = true;
+  const batch = queue.slice(0, 100);
+  const r = await lbRequest('/submit-listens', {
+    listen_type: batch.length === 1 ? 'single' : 'import',
+    payload: batch,
+  });
+  lbFlushing = false;
+  if (r.status === 200 || r.status === 400) {
+    saveState({ lbQueue: (loadState().lbQueue || []).slice(batch.length) });
+    if (r.status === 200) {
+      if (lbStatus === 'offline') lbStatus = 'ok';
+      console.log(`[listenbrainz] sent ${batch.length} listen${batch.length === 1 ? '' : 's'}`);
+    } else {
+      console.error('[listenbrainz] listen rejected and dropped:', r.json && r.json.error);
+    }
+    refreshUi();
+    if ((loadState().lbQueue || []).length) lbFlush();
+    return;
+  }
+  if (r.status === 401) {
+    lbStatus = 'invalid';
+    console.error('[listenbrainz] token rejected');
+  } else {
+    lbStatus = 'offline';
+    console.error('[listenbrainz] send failed (' + (r.error || r.status) + '), will retry');
+  }
+  refreshUi();
+}
+
+function lbNowPlaying(p) {
+  if (!lbEnabled() || lbStatus !== 'ok' || !p.title || !p.artist) return;
+  lbRequest('/submit-listens', {
+    listen_type: 'playing_now',
+    payload: [{ track_metadata: lbMeta(p) }],
+  }).then((r) => {
+    if (r.status !== 200) console.error('[listenbrainz] now playing failed:', r.error || r.status);
+  });
+}
+
+function lbCheckThreshold() {
+  const p = lbPlay;
+  if (!p || p.submitted || !lbEnabled() || !p.title || !p.artist) return;
+  if (!p.duration || p.duration < 30) return;
+  const played = p.played + (p.playingSince ? (Date.now() - p.playingSince) / 1000 : 0);
+  if (played < Math.min(240, p.duration / 2)) return;
+  p.submitted = true;
+  const listen = { listened_at: p.startedAt, track_metadata: lbMeta(p) };
+  saveState({ lbQueue: [...(loadState().lbQueue || []), listen].slice(-LB_QUEUE_MAX) });
+  lbLast = `${listen.track_metadata.track_name} – ${p.artist}`;
+  refreshUi();
+  lbFlush();
+}
+
+function lbTrack(song) {
+  const now = Date.now();
+  const key = songKey(song);
+  const p = lbPlay;
+  const prevPos = p ? p.pos + (p.paused ? 0 : (now - p.posAt) / 1000) : 0;
+  const restarted = p && p.key === key && song.elapsed < 5 && prevPos - song.elapsed > 20;
+
+  if (!p || p.key !== key || restarted) {
+    lbPlay = {
+      key,
+      title: song.title,
+      artist: song.artist,
+      album: song.album || '',
+      duration: song.duration || 0,
+      url: song.url,
+      startedAt: Math.floor(now / 1000 - (song.elapsed || 0)),
+      played: 0,
+      playingSince: song.paused ? null : now,
+      submitted: false,
+      pos: song.elapsed || 0,
+      posAt: now,
+      paused: song.paused,
+    };
+    if (!song.paused) lbNowPlaying(lbPlay);
+    return;
+  }
+
+  if (song.paused && p.playingSince) {
+    p.played += (now - p.playingSince) / 1000;
+    p.playingSince = null;
+  } else if (!song.paused && !p.playingSince) {
+    p.playingSince = now;
+    lbNowPlaying(p);
+  }
+  if (song.duration) p.duration = song.duration;
+  if (song.album) p.album = song.album;
+  if (song.url) p.url = song.url;
+  p.pos = song.elapsed || 0;
+  p.posAt = now;
+  p.paused = song.paused;
+  lbCheckThreshold();
+}
+
+function lbModel() {
+  const s = loadState();
+  return {
+    on: s.lbOn !== false,
+    hasToken: !!lbToken(),
+    status: lbStatus,
+    user: lbUser,
+    last: lbLast,
+    queued: (s.lbQueue || []).length,
+  };
+}
+
+function lbSetToken(value) {
+  const token = String(value || '').trim();
+  if (!token) return;
+  lbStoreToken(token);
+  lbCheck();
+}
+
+function lbClear() {
+  lbStoreToken(null);
+  lbStatus = 'none';
+  lbUser = null;
+  refreshUi();
+}
+
 ipcMain.on('song-update', (_e, song) => {
   const s = loadState();
   const prevKey = songKey(lastSong);
@@ -1323,6 +1561,7 @@ ipcMain.on('song-update', (_e, song) => {
   else updateTaskbar();
 
   updatePresence(lastSong);
+  lbTrack(lastSong);
 });
 
 app.on('second-instance', showWindow);
@@ -1343,6 +1582,13 @@ app.whenReady().then(() => {
   startRPC();
   setInterval(updateTaskbar, 1000);
   if (loadState().miniOpen === true) setMini(true);
+  lbCheck();
+  setInterval(lbCheckThreshold, 5000);
+  setInterval(() => {
+    if (!lbToken() || lbStatus === 'invalid') return;
+    if (lbStatus === 'offline') lbCheck();
+    else lbFlush();
+  }, 60000);
 });
 
 app.on('window-all-closed', () => app.quit());
