@@ -1,6 +1,6 @@
 {
   "name": "ytm-player",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "YMP, a desktop player for YouTube Music",
   "main": "main.js",
   "scripts": {

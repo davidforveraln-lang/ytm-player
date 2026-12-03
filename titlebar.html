@@ -7,20 +7,19 @@
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; user-select: none; font-family: Roboto, Arial, sans-serif; }
   body { position: relative; }
   #bar { height: 36px; display: flex; align-items: center; -webkit-app-region: drag; }
-  #plugins { -webkit-app-region: no-drag; margin-left: 8px; height: 26px; padding: 0 12px; background: #000; color: #fff; border: none; border-radius: 6px; font-size: 13px; cursor: pointer; }
-  #plugins:hover { background: #1f1f1f; }
+  #settings { -webkit-app-region: no-drag; margin-left: 8px; height: 26px; padding: 0 12px; background: #000; color: #fff; border: none; border-radius: 6px; font-size: 13px; cursor: pointer; }
+  #settings:hover { background: #1f1f1f; }
   #viz { position: absolute; left: 110px; top: 6px; width: calc(100% - 270px); height: 24px; pointer-events: none; }
 </style>
 </head>
 <body>
-  <div id="bar"><button id="plugins">Plugins</button></div>
+  <div id="bar"><button id="settings">Settings</button></div>
   <canvas id="viz"></canvas>
   <script>
     const { ipcRenderer } = require('electron');
 
-    document.getElementById('plugins').addEventListener('click', () => {
-      const r = document.getElementById('plugins').getBoundingClientRect();
-      ipcRenderer.send('open-plugins', Math.round(r.left), Math.round(r.bottom));
+    document.getElementById('settings').addEventListener('click', () => {
+      ipcRenderer.send('open-settings');
     });
 
     const canvas = document.getElementById('viz');

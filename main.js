@@ -592,15 +592,6 @@ const SLEEP_OPTIONS = [
   ['song', 'After this song'],
 ];
 
-function radios(items, current, onPick) {
-  return items.map(([value, label]) => ({
-    label,
-    type: 'radio',
-    checked: current === value,
-    click: () => onPick(value),
-  }));
-}
-
 function setSleep(mode) {
   clearTimeout(sleepTimer);
   sleepTimer = null;
@@ -629,12 +620,6 @@ function sleepLeft() {
   return sleepEnd ? Math.max(1, Math.ceil((sleepEnd - Date.now()) / 60000)) : 0;
 }
 
-function sleepLabel() {
-  if (sleepMode === 'song') return 'Sleep timer (after this song)';
-  if (sleepEnd) return `Sleep timer (${sleepLeft()} min left)`;
-  return 'Sleep timer';
-}
-
 function currentVizMode(s) {
   const mode = s.vizMode || (s.visualizer === false ? 'off' : 'cover');
   return VIZ_MODES.some(([id]) => id === mode) ? mode : 'cover';
@@ -658,117 +643,6 @@ function setSongOffset(value) {
 
 function reloadLyrics() {
   sendCommand('reload-lyrics');
-}
-
-function pluginsMenu() {
-  const s = loadState();
-  const mode = currentVizMode(s);
-  const eq = normalizeEq(s.eqParams);
-  const preset = (s.eqUi && s.eqUi.preset) || 'flat';
-  const customs = customPresets().map((p) => [p.id, menuText(p.label)]);
-  const key = songKey(lastSong);
-
-  return Menu.buildFromTemplate([
-    { label: 'Settings…', click: openSettings },
-    { type: 'separator' },
-    {
-      label: 'Visualizer',
-      submenu: [
-        { label: 'Style', submenu: radios(VIZ_MODES, mode, (v) => setting({ vizMode: v })) },
-        { label: 'Colors', submenu: radios(VIZ_COLORS, s.vizColor || 'cover', (v) => setting({ vizColor: v })) },
-        { label: 'Sensitivity', submenu: radios(VIZ_SENS, s.vizSens || 1, (v) => setting({ vizSens: v })) },
-        { label: 'Bar count', submenu: radios(VIZ_BARS, s.vizBars || 64, (v) => setting({ vizBars: v })) },
-      ],
-    },
-    {
-      label: 'Background glow',
-      type: 'checkbox',
-      checked: s.glow === true,
-      click: (item) => setting({ glow: item.checked }),
-    },
-    {
-      label: 'Equalizer',
-      submenu: [
-        { label: 'Open equalizer…', click: openEqualizer },
-        { label: 'Equalizer on', type: 'checkbox', checked: eq.on, click: (item) => setEqOn(item.checked) },
-        { type: 'separator' },
-        ...radios(EQ_PRESETS, preset, applyEqPreset),
-        ...(customs.length ? [{ type: 'separator' }, ...radios(customs, preset, applyEqPreset)] : []),
-      ],
-    },
-    {
-      label: 'Lyrics',
-      submenu: [
-        {
-          label: 'LRCLIB lyrics',
-          type: 'checkbox',
-          checked: s.lrclib !== false,
-          click: (item) => setting({ lrclib: item.checked }),
-        },
-        { label: 'Sync', submenu: radios(LRC_OFFSETS, s.lrcOffset || 0, (v) => setting({ lrcOffset: v })) },
-        {
-          label: 'Sync for this song',
-          enabled: !!key,
-          submenu: radios(SONG_OFFSETS, songOffsetFor(s, key), setSongOffset),
-        },
-        { label: 'Font size', submenu: radios(LRC_SIZES, s.lrcSize || 1, (v) => setting({ lrcSize: v })) },
-        { type: 'separator' },
-        { label: 'Reload lyrics', enabled: s.lrclib !== false, click: reloadLyrics },
-        { label: 'Search lyrics…', enabled: !!key, click: openLyricsSearch },
-      ],
-    },
-    { label: sleepLabel(), submenu: radios(SLEEP_OPTIONS, sleepMode, (v) => setSleep(v)) },
-    { label: 'Mini player', type: 'checkbox', checked: alive(miniWin), click: (item) => setMini(item.checked) },
-    { type: 'separator' },
-    {
-      label: 'Song notifications',
-      type: 'checkbox',
-      checked: s.notify !== false,
-      click: (item) => setting({ notify: item.checked }),
-    },
-    {
-      label: 'Discord',
-      submenu: [
-        {
-          label: 'Listen button',
-          type: 'checkbox',
-          checked: s.discordButton !== false,
-          click: (item) => setting({ discordButton: item.checked }),
-        },
-        {
-          label: 'Paused status',
-          type: 'checkbox',
-          checked: s.discordPaused !== false,
-          click: (item) => setting({ discordPaused: item.checked }),
-        },
-      ],
-    },
-    {
-      label: 'Taskbar',
-      submenu: [
-        {
-          label: 'Song progress on taskbar icon',
-          type: 'checkbox',
-          checked: s.taskbarProgress !== false,
-          click: (item) => setting({ taskbarProgress: item.checked }),
-        },
-        {
-          label: 'Playback buttons in taskbar preview',
-          type: 'checkbox',
-          checked: s.thumbButtons !== false,
-          click: (item) => setting({ thumbButtons: item.checked }),
-        },
-      ],
-    },
-    {
-      label: 'Close to tray',
-      type: 'checkbox',
-      checked: s.closeToTray !== false,
-      click: (item) => setting({ closeToTray: item.checked }),
-    },
-    { type: 'separator' },
-    { label: 'Check YouTube layout…', click: () => sendCommand('diagnose') },
-  ]);
 }
 
 function settingsModel() {
@@ -1396,9 +1270,7 @@ ipcMain.handle('get-resume', () => loadState());
 ipcMain.handle('fetch-image', (_e, url) => fetchImageBuffer(url));
 ipcMain.on('save-state', (_e, state) => saveState(state));
 
-ipcMain.on('open-plugins', (_e, x, y) => {
-  pluginsMenu().popup({ window: win, x, y });
-});
+ipcMain.on('open-settings', openSettings);
 
 ipcMain.on('viz-data', (_e, data) => {
   if (alive(win)) win.webContents.send('viz-data', data);
